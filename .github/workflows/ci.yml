@@ -44,6 +44,11 @@ jobs:
       - name: cargo clippy
         if: matrix.full_gates == true
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: cargo test
-        if: matrix.full_gates == true
+      - name: cargo test (Linux incl. UI snapshots)
+        if: matrix.full_gates == true && runner.os == 'Linux'
         run: cargo test --workspace --locked
+      - name: cargo test (Windows unit + integration; UI snapshots baselined on Linux)
+        if: matrix.full_gates == true && runner.os == 'Windows'
+        run: |
+          cargo test --workspace --locked --lib --bins
+          cargo test -p ferrodisc-bench --locked --test engine_smoke
