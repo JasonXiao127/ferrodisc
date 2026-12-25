@@ -1,0 +1,199 @@
+name: Release
+
+# Tier 1 release artifacts: Linux (x64 + ARM64) and Windows (x64 + ARM64).
+# macOS is Tier 2 (compile-checked in ci.yml) and is intentionally not packaged here.
+# Binaries are never packed with UPX or any other packer; the release profile strips symbols.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        # cargo audit exits non-zero when any known vulnerability is found.
+        run: cargo audit
+
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Linux Mesa Vulkan drivers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+  build:
+    name: build (${{ matrix.artifact }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x64 built natively on Ubuntu 22.04 (glibc 2.35 floor).
+          - artifact: ferrodisc-linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          # Linux ARM64 cross-compiled on Ubuntu 22.04 with gcc-aarch64-linux-gnu
+          # (same glibc 2.35 floor; works on standard GitHub-hosted runners).
+          - artifact: ferrodisc-linux-aarch64
+            os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          # Windows ARM64 is cross-compiled on windows-latest; the preflight step
+          # verifies the ARM64 MSVC linker before the build runs.
+          - artifact: ferrodisc-windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - artifact: ferrodisc-windows-aarch64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Linux ARM64 cross toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+      - name: Verify Windows ARM64 MSVC toolchain
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found; cannot verify ARM64 MSVC toolchain for ${{ matrix.target }}."
+          }
+          $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $install) {
+            throw "Visual Studio C++ build tools were not found on this runner."
+          }
+          $linker = Get-ChildItem -Path (Join-Path $install "VC\Tools\MSVC") -Recurse -Filter link.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\Hostx64\\arm64\\link\.exe$' } |
+            Select-Object -First 1
+          if (-not $linker) {
+            throw "ARM64 MSVC link.exe was not found under $install. Install Microsoft.VisualStudio.Component.VC.Tools.ARM64 on the runner or use a native windows-11-arm runner."
+          }
+          "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$($linker.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "ARM64 MSVC linker: $($linker.FullName)"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binaries
+        run: cargo build --workspace --release --target ${{ matrix.target }} --locked
+      - name: Package binaries (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="dist/${{ matrix.artifact }}"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/ferrodisc" "$stage/"
+          cp "target/${{ matrix.target }}/release/ferrodisc-ui" "$stage/"
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "$stage" ferrodisc ferrodisc-ui
+          ls -lh "dist/${{ matrix.artifact }}.tar.gz"
+      - name: Package binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "dist/${{ matrix.artifact }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/ferrodisc.exe" "$stage/"
+          Copy-Item "target/${{ matrix.target }}/release/ferrodisc-ui.exe" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
+          Get-Item "dist/${{ matrix.artifact }}.zip" | Format-List Name,Length
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/${{ matrix.artifact }}.${{ matrix.archive }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: checksums and GitHub Release
+    needs: [audit, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ferrodisc-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum ferrodisc-*.tar.gz ferrodisc-*.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload SHA256SUMS.txt
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            --title "ferroDisc ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            dist/ferrodisc-*.tar.gz \
+            dist/ferrodisc-*.zip \
+            dist/SHA256SUMS.txt

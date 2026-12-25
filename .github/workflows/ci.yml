@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            full_gates: true
+          - os: windows-latest
+            full_gates: true
+          - os: macos-latest
+            full_gates: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Linux Mesa Vulkan drivers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check (macOS Tier 2 stub)
+        if: matrix.full_gates == false
+        run: cargo check --workspace --locked
+      - name: cargo check
+        if: matrix.full_gates == true
+        run: cargo check --workspace --all-targets --locked
+      - name: cargo fmt
+        if: matrix.full_gates == true
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        if: matrix.full_gates == true
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo test
+        if: matrix.full_gates == true
+        run: cargo test --workspace --locked

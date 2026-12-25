@@ -1,0 +1,23 @@
+[package]
+name = "ferrodisc-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ferrodisc"
+path = "src/main.rs"
+
+[dependencies]
+ferrodisc-core = { workspace = true }
+ferrodisc-bench = { workspace = true }
+ferrodisc-smart = { workspace = true }
+clap = { workspace = true }
+ctrlc = { workspace = true }
+serde_json = { workspace = true }
+crossbeam-channel = { workspace = true }
+
+[lints]
+workspace = true

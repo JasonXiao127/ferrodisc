@@ -1,0 +1,11 @@
+/target
+**/tests/snapshots/**/*.diff.png
+**/tests/snapshots/**/*.new.png
+**/tests/snapshots/**/*.old.png
+.opencode/plans/
+.opencode/audit/
+.bench_*.tmp
+.settings*.tmp
+settings.json
+.DS_Store
+Thumbs.db
