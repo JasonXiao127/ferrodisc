@@ -1,13 +1,13 @@
 # Bundled UI Fonts
 
-`ferroDisc` ships with egui's `default_fonts` fallbacks enabled by default. The optional
-`bundled-fonts` Cargo feature instead prepends real `Inter` (proportional UI) and
+`ferroDisc` ships with egui's `default_fonts` fallbacks enabled as well. The
+`bundled-fonts` Cargo feature (on by default) prepends real `Inter` (proportional UI) and
 `JetBrains Mono` (numbers, hex, serials) fonts at index `0` of their respective font families,
 leaving the default fallbacks behind them for broad Unicode coverage.
 
-The font binaries are **not committed** to this repository. Do not add placeholder or dummy
-`.ttf` files. Obtain the real fonts, add them to this directory, and keep each project's
-`OFL.txt` license beside them **before** enabling `--features bundled-fonts`.
+The font binaries and their `Inter-OFL.txt` / `JetBrainsMono-OFL.txt` licenses are committed in
+this directory. Build with `--no-default-features` to disable `bundled-fonts` and use egui's
+`default_fonts` alone; never replace the real assets with placeholder or truncated TTF data.
 
 ## Expected Filenames
 
@@ -44,15 +44,20 @@ crates/ui/assets/fonts/
 └── JetBrainsMono-OFL.txt    # copy of JetBrains Mono's OFL.txt
 ```
 
-## Enabling
+## Enabling and Disabling
 
-Keep `bundled-fonts` off for normal builds. After placing the real font files and their
-`OFL.txt` licenses here, the feature can be enabled explicitly:
+Bundled fonts are enabled by default for normal builds:
 
 ```sh
-cargo run -p ferrodisc-ui --features bundled-fonts
+cargo run -p ferrodisc-ui
 ```
 
-If the bundled font asset slots in `crates/ui/src/fonts.rs` are still `None`, the app falls
-back cleanly to egui's `default_fonts`; never replace the real assets with fake or truncated
-TTF data.
+To opt out and fall back to egui's `default_fonts` alone:
+
+```sh
+cargo run -p ferrodisc-ui --no-default-features
+```
+
+If the bundled font asset slots in `crates/ui/src/fonts.rs` are built without the feature, the
+app falls back cleanly to egui's `default_fonts`; never replace the real assets with fake or
+truncated TTF data.

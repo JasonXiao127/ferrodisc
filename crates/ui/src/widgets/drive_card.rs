@@ -512,8 +512,8 @@ mod tests {
 
     #[test]
     fn temp_capsule_text_drops_tenths() {
-        assert_eq!(temp_capsule_text(Some(41.0)), "41 C");
-        assert_eq!(temp_capsule_text(Some(47.4)), "47 C");
+        assert_eq!(temp_capsule_text(Some(41.0)), "41 °C");
+        assert_eq!(temp_capsule_text(Some(47.4)), "47 °C");
         assert_eq!(temp_capsule_text(None), "-");
     }
 

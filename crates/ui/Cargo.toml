@@ -11,7 +11,7 @@ name = "ferrodisc-ui"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["bundled-fonts"]
 dev-inspection = ["eframe/inspection"]
 bundled-fonts = []
 

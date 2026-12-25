@@ -1,8 +1,8 @@
 //! Font installation for the desktop UI.
 //!
-//! `bundled-fonts` is intentionally off by default. Optional `Inter` and `JetBrains Mono` assets
-//! are documented in `crates/ui/assets/fonts/README.md`; until real TTFs are bundled, egui's
-//! `default_fonts` fallbacks remain active.
+//! `bundled-fonts` is enabled by default and embeds the real `Inter` and `JetBrains Mono`
+//! assets under `crates/ui/assets/fonts/`. egui's `default_fonts` fallbacks stay behind them
+//! for broad Unicode coverage; builds with `--no-default-features` use those fallbacks alone.
 
 use egui::{FontData, FontDefinitions, FontFamily, FontId};
 use std::sync::Arc;
@@ -19,11 +19,12 @@ pub const MONO_FONT_FILE: &str = "JetBrainsMono-Regular.ttf";
 /// Bundled font asset slots used under `bundled-fonts`.
 #[cfg(feature = "bundled-fonts")]
 mod bundled {
-    /// Real `Inter` TTF bytes (`Inter-Regular.ttf`), or `None` until assets are bundled.
-    pub const INTER: Option<&'static [u8]> = None;
-    /// Real `JetBrains Mono` TTF bytes (`JetBrainsMono-Regular.ttf`), or `None` until assets are
-    /// bundled.
-    pub const JETBRAINS_MONO: Option<&'static [u8]> = None;
+    /// Real `Inter` TTF bytes (`Inter-Regular.ttf`).
+    pub const INTER: Option<&'static [u8]> =
+        Some(include_bytes!("../assets/fonts/Inter-Regular.ttf"));
+    /// Real `JetBrains Mono` TTF bytes (`JetBrainsMono-Regular.ttf`).
+    pub const JETBRAINS_MONO: Option<&'static [u8]> =
+        Some(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"));
 }
 
 /// Install the configured font definitions on an egui context.
@@ -151,6 +152,23 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(mono.first().map(String::as_str), Some(MONO_FONT_NAME));
         assert_eq!(&mono[1..], default_mono.as_slice());
+    }
+
+    #[cfg(feature = "bundled-fonts")]
+    #[test]
+    fn bundled_assets_are_populated_true_type_fonts() {
+        for bytes in [bundled::INTER, bundled::JETBRAINS_MONO] {
+            let Some(bytes) = bytes else {
+                panic!("bundled font asset should be present");
+            };
+            assert!(bytes.len() > 1_000);
+            assert!(
+                bytes.starts_with(&[0, 1, 0, 0])
+                    || bytes.starts_with(b"true")
+                    || bytes.starts_with(b"OTTO"),
+                "expected TrueType/OpenType header"
+            );
+        }
     }
 
     #[test]

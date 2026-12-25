@@ -599,8 +599,8 @@ fn assert_smart_tab(harness: &Harness<'static, App>) {
             .is_empty()
     );
     for label in [
-        "47 C",
-        "Warn 45 C / Crit 55 C",
+        "47 °C",
+        "Warn 45 °C / Crit 55 °C",
         "24.6 TB",
         "Read 31.4 TB",
         "21,456 h",
@@ -692,7 +692,7 @@ fn assert_smart_tab(harness: &Harness<'static, App>) {
         "Total LBAs Written",
         "21,456 h",
         "2.4 yrs",
-        "47 C",
+        "47 °C",
     ] {
         assert_any_label_inside(harness, label, viewport);
     }
@@ -724,7 +724,7 @@ fn assert_banners(harness: &Harness<'static, App>) {
     let abort_message = rect_inside(
         harness,
         Role::Label,
-        "Thermal abort: 82 C reached threshold 80 C at 42.3 s",
+        "Thermal abort: 82 °C reached threshold 80 °C at 42.3 s",
         viewport,
     );
     assert_vertical_band(udev_message, band_one_top, band_one_bottom, "udev message");

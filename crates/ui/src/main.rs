@@ -1,5 +1,7 @@
 //! Desktop GUI entry point for ferroDisc.
 
+mod icon;
+
 use ferrodisc_core::{BenchBackend, SmartProvider};
 use ferrodisc_ui::mock::{self, Mock};
 use ferrodisc_ui::{App, theme};
@@ -64,6 +66,7 @@ fn main() -> ExitCode {
         Ok(CliAction::Run { mock_mode }) => {
             let options = eframe::NativeOptions {
                 viewport: egui::ViewportBuilder::default()
+                    .with_icon(icon::app_icon())
                     .with_title("ferroDisc")
                     .with_inner_size(egui::vec2(theme::WINDOW_WIDTH, theme::WINDOW_HEIGHT))
                     .with_min_inner_size(egui::vec2(

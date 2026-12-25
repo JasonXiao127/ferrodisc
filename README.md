@@ -52,7 +52,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-*(Optional bundled typography: `Inter` and `JetBrains Mono` are not committed to the repo. See [crates/ui/assets/fonts/README.md](crates/ui/assets/fonts/README.md) before enabling `--features bundled-fonts`.)*
+*(Bundled typography is enabled by default: `Inter` and `JetBrains Mono` with their OFL licenses ship under `crates/ui/assets/fonts/` and fall back to egui's `default_fonts` when built with `--no-default-features`. See [crates/ui/assets/fonts/README.md](crates/ui/assets/fonts/README.md).)*
 
 ## Permissions (Rootless-First)
 

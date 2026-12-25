@@ -31,8 +31,8 @@ use ferrodisc_core::{
     AccessPattern, BenchBackend, BenchConfig, BenchPhaseSpec, BenchPreset, BenchTick, BusType,
     DegradationReason, DiskError, FillMode, HealthStatus as CoreHealthStatus, LatencyStats,
     MountTarget, PhaseSummary, PhysicalDrive, RawSmartAttribute, SmartProvider, SmartSnapshot,
-    TelemetrySource, export_report_json, fmt_bytes_binary, fmt_duration_hms, fmt_latency_us,
-    mask_serial, masked_report, resolve_temp_thresholds, sanitize_f64, validate_config,
+    TelemetrySource, export_report_json, fmt_bytes_binary, fmt_duration_hms, mask_serial,
+    masked_report, resolve_temp_thresholds, sanitize_f64, validate_config,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1493,8 +1493,8 @@ impl App {
                 .map(|stats| {
                     format!(
                         "{} / {}",
-                        fmt_latency_us(stats.p50_us),
-                        fmt_latency_us(stats.p99_us)
+                        ui_fmt::format_latency_us(stats.p50_us),
+                        ui_fmt::format_latency_us(stats.p99_us)
                     )
                 })
                 .unwrap_or_else(|| "—".to_string());
@@ -3058,7 +3058,7 @@ fn draw_abort_chip(ui: &mut Ui, controls: &mut BenchControls, c: &ThemeColors) {
                         egui::DragValue::new(&mut abort_temp)
                             .range(30.0..=110.0)
                             .speed(1.0)
-                            .suffix(" C"),
+                            .suffix(" °C"),
                     );
                     name_widget(
                         &abort_drag,
@@ -3221,10 +3221,10 @@ fn latency_tooltip_ui(ui: &mut Ui, stats: LatencyStats, c: &ThemeColors) {
     ui.label(
         RichText::new(format!(
             "p50 {} · p95 {} · p99 {} · max {}",
-            fmt_latency_us(stats.p50_us),
-            fmt_latency_us(stats.p95_us),
-            fmt_latency_us(stats.p99_us),
-            fmt_latency_us(stats.max_us)
+            ui_fmt::format_latency_us(stats.p50_us),
+            ui_fmt::format_latency_us(stats.p95_us),
+            ui_fmt::format_latency_us(stats.p99_us),
+            ui_fmt::format_latency_us(stats.max_us)
         ))
         .size(9.5)
         .monospace()

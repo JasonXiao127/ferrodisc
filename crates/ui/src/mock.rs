@@ -324,7 +324,7 @@ fn nvme_attributes(base_temp: f32) -> Vec<RawSmartAttribute> {
             [Some(base_temp as u8), None, Some(75)],
             false,
             base_temp as u64,
-            &format!("{base_temp:.0} C"),
+            &format!("{base_temp:.0} °C"),
             HealthStatus::Good,
         ),
         raw_attr(

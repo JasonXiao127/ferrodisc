@@ -1084,7 +1084,7 @@ fn format_hud_text(
     };
     let temp = match temp_c {
         Some(value) if value.is_finite() => format_temp_hud(value),
-        _ => "--.- C".to_string(),
+        _ => "--.- °C".to_string(),
     };
     format!("{time}  |  Throughput {throughput}  |  Temp {temp}")
 }
@@ -1119,11 +1119,11 @@ fn format_throughput_tick(value: f64) -> String {
 
 fn format_temperature_tick(value: f64) -> String {
     if !value.is_finite() {
-        return "-- C".to_string();
+        return "-- °C".to_string();
     }
     let rounded = value.round();
     let normalized = if rounded == 0.0 { 0.0 } else { rounded };
-    format!("{normalized:.0} C")
+    format!("{normalized:.0} °C")
 }
 
 fn format_elapsed_tick(ms: f64) -> String {
@@ -1288,8 +1288,8 @@ mod tests {
         assert_eq!(format_throughput_tick(2_000.0), "2k");
         assert_eq!(format_throughput_tick(6_000.0), "6k");
         assert_eq!(format_throughput_tick(f64::NAN), "--");
-        assert_eq!(format_temperature_tick(40.0), "40 C");
-        assert_eq!(format_temperature_tick(40.6), "41 C");
+        assert_eq!(format_temperature_tick(40.0), "40 °C");
+        assert_eq!(format_temperature_tick(40.6), "41 °C");
         assert_eq!(format_elapsed_tick(0.0), "0s");
         assert_eq!(format_elapsed_tick(1_000.0), "1s");
         assert_eq!(format_elapsed_tick(1_500.0), "1.5s");
@@ -1413,15 +1413,15 @@ mod tests {
     fn hud_text_formats_placeholders_and_values() {
         assert_eq!(
             format_hud_text(None, None, None),
-            "t=--.-s  |  Throughput --.- MB/s  |  Temp --.- C"
+            "t=--.-s  |  Throughput --.- MB/s  |  Temp --.- °C"
         );
         assert_eq!(
             format_hud_text(Some(1500.0), Some(1234.5), Some(45.5)),
-            "t=1.5s  |  Throughput 1,234.5 MB/s  |  Temp 45.5 C"
+            "t=1.5s  |  Throughput 1,234.5 MB/s  |  Temp 45.5 °C"
         );
         assert_eq!(
             format_hud_text(Some(5478.81), Some(5478.81), Some(47.0)),
-            "t=5.5s  |  Throughput 5,478.8 MB/s  |  Temp 47.0 C"
+            "t=5.5s  |  Throughput 5,478.8 MB/s  |  Temp 47.0 °C"
         );
     }
 }

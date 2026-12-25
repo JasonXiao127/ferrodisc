@@ -440,10 +440,10 @@ mod tests {
         let message = notice.message();
         assert_eq!(
             message,
-            "Thermal abort: 82 C reached threshold 80 C at 42.3 s"
+            "Thermal abort: 82 °C reached threshold 80 °C at 42.3 s"
         );
         assert!(!message.contains("ms"));
-        assert!(message.is_ascii());
+        assert!(message.contains("°C"));
     }
 
     #[cfg(not(windows))]

@@ -779,7 +779,7 @@ pub struct ThermalAbortRecord {
 impl ThermalAbortRecord {
     pub fn message(&self) -> String {
         format!(
-            "Thermal abort: {:.1} C reached threshold {:.1} C at {} ms",
+            "Thermal abort: {:.1} °C reached threshold {:.1} °C at {} ms",
             self.temp_celsius, self.threshold_celsius, self.elapsed_ms
         )
     }

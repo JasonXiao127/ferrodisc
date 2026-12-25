@@ -477,10 +477,14 @@ fn is_sector_count_attribute(key: &str, id: u16) -> bool {
 
 fn parse_temperature_c(attribute: &ferrodisc_core::RawSmartAttribute) -> f32 {
     let trimmed = attribute.raw_display.trim();
-    let numeric = trimmed
+    let without_c = trimmed
         .strip_suffix('C')
         .or_else(|| trimmed.strip_suffix('c'))
-        .unwrap_or(trimmed)
+        .unwrap_or(trimmed);
+    let numeric = without_c
+        .strip_suffix('°')
+        .or_else(|| without_c.strip_suffix('º'))
+        .unwrap_or(without_c)
         .trim();
     if let Some(hex) = numeric
         .strip_prefix("0x")
@@ -710,14 +714,14 @@ mod tests {
     fn raw_value_display_formats_temperatures() {
         let celsius = raw_attribute(194, "Temperature_Celsius", 47, "47");
         let display = raw_value_display(&celsius);
-        assert_eq!(display.value, "47 C");
+        assert_eq!(display.value, "47 °C");
         assert_eq!(display.caveat, None);
 
-        let composite = raw_attribute(2, "Composite Temperature", 41, "41 C");
-        assert_eq!(raw_value_display(&composite).value, "41 C");
+        let composite = raw_attribute(2, "Composite Temperature", 41, "41 °C");
+        assert_eq!(raw_value_display(&composite).value, "41 °C");
 
         let by_id = raw_attribute(190, "Unknown_Attribute", 53, "53");
-        assert_eq!(raw_value_display(&by_id).value, "53 C");
+        assert_eq!(raw_value_display(&by_id).value, "53 °C");
     }
 
     #[test]

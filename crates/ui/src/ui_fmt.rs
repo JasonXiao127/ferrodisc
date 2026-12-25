@@ -1,8 +1,8 @@
 //! UI-facing number, byte, temperature, and duration formatting helpers.
 //!
 //! These helpers live in the UI crate so `ferrodisc-core` stays untouched.
-//! Output uses ASCII fallbacks (`C`, `us`) so the default egui fallback fonts
-//! never render missing-glyph tofu boxes.
+//! Bundled `Inter` and `JetBrains Mono` include the `°C` and `µs` glyphs; egui's
+//! `default_fonts` fallbacks also cover them when `bundled-fonts` is disabled.
 
 use ferrodisc_core::{sanitize_f32, sanitize_f64};
 
@@ -72,17 +72,28 @@ pub fn format_speed_value(value: f64) -> String {
     format_fixed_commas(value, 1)
 }
 
-/// Short temperature (`41.0` -> `41 C`, no noisy `.0`).
+/// Short temperature (`41.0` -> `41 °C`, no noisy `.0`).
 pub fn format_temp_short(temp_c: f32) -> String {
     let temp = sanitize_f32(temp_c);
     let rounded = temp.round();
     let normalized = if rounded == 0.0 { 0.0 } else { rounded };
-    format!("{normalized:.0} C")
+    format!("{normalized:.0} °C")
 }
 
-/// Hover HUD temperature keeps one decimal (`47.0` -> `47.0 C`).
+/// Hover HUD temperature keeps one decimal (`47.0` -> `47.0 °C`).
 pub fn format_temp_hud(temp_c: f32) -> String {
-    format!("{:.1} C", sanitize_f32(temp_c))
+    format!("{:.1} °C", sanitize_f32(temp_c))
+}
+
+/// Format a latency expressed in microseconds, switching to ms/s for large values.
+pub fn format_latency_us(us: u64) -> String {
+    if us >= 1_000_000 {
+        format!("{:.2} s", us as f64 / 1_000_000.0)
+    } else if us >= 1_000 {
+        format!("{:.2} ms", us as f64 / 1_000.0)
+    } else {
+        format!("{us} µs")
+    }
 }
 
 /// Format a millisecond duration as seconds (`42300` -> `42.3 s`).
@@ -251,12 +262,20 @@ mod tests {
 
     #[test]
     fn temperatures_drop_tenths_where_requested() {
-        assert_eq!(format_temp_short(41.0), "41 C");
-        assert_eq!(format_temp_short(47.4), "47 C");
-        assert_eq!(format_temp_short(-0.2), "0 C");
-        assert_eq!(format_temp_short(f32::NAN), "0 C");
-        assert_eq!(format_temp_hud(47.0), "47.0 C");
-        assert_eq!(format_temp_hud(41.25), "41.2 C");
+        assert_eq!(format_temp_short(41.0), "41 °C");
+        assert_eq!(format_temp_short(47.4), "47 °C");
+        assert_eq!(format_temp_short(-0.2), "0 °C");
+        assert_eq!(format_temp_short(f32::NAN), "0 °C");
+        assert_eq!(format_temp_hud(47.0), "47.0 °C");
+        assert_eq!(format_temp_hud(41.25), "41.2 °C");
+    }
+
+    #[test]
+    fn latency_uses_microseconds_milliseconds_and_seconds() {
+        assert_eq!(format_latency_us(0), "0 µs");
+        assert_eq!(format_latency_us(999), "999 µs");
+        assert_eq!(format_latency_us(1_500), "1.50 ms");
+        assert_eq!(format_latency_us(1_500_000), "1.50 s");
     }
 
     #[test]
@@ -265,7 +284,7 @@ mod tests {
         assert_eq!(format_seconds_from_ms(0), "0.0 s");
         assert_eq!(
             format_thermal_abort(82.0, 80.0, 42_300),
-            "Thermal abort: 82 C reached threshold 80 C at 42.3 s"
+            "Thermal abort: 82 °C reached threshold 80 °C at 42.3 s"
         );
     }
 
