@@ -107,6 +107,37 @@ pub(crate) struct OverlappedSlot {
 
 const _: () = assert!(core::mem::offset_of!(OverlappedSlot, overlapped) == 0);
 
+/// Heap-pinned owner of one [`OverlappedSlot`].
+///
+/// Wrapping the `Box` keeps each slot at a stable heap address while avoiding a direct
+/// `Vec<Box<OverlappedSlot>>` layout, and `std::mem::forget` on this wrapper still leaks the
+/// inner allocation without running `OverlappedSlot`'s drop glue.
+struct PinnedSlot(Box<OverlappedSlot>);
+
+impl PinnedSlot {
+    fn from_slot(slot: OverlappedSlot) -> Self {
+        Self(Box::new(slot))
+    }
+
+    fn as_mut(&mut self) -> &mut OverlappedSlot {
+        &mut self.0
+    }
+}
+
+impl std::ops::Deref for PinnedSlot {
+    type Target = OverlappedSlot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PinnedSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl std::fmt::Debug for OverlappedSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OverlappedSlot")
@@ -163,7 +194,7 @@ enum RawPoll {
 struct IocpWorker {
     file: OwnedHandle,
     port: OwnedHandle,
-    slots: Vec<Box<OverlappedSlot>>,
+    slots: Vec<PinnedSlot>,
     free_slots: Vec<usize>,
     in_flight: usize,
     pool_in_use: Vec<bool>,
@@ -225,7 +256,7 @@ impl IocpWorker {
         let file = open_overlapped_file(ctx.path, ctx.config.durability)?;
         let port = create_completion_port(&file, ctx.thread_id)?;
 
-        let mut slots: Vec<Box<OverlappedSlot>> = Vec::new();
+        let mut slots: Vec<PinnedSlot> = Vec::new();
         slots.try_reserve_exact(queue_depth).map_err(|_| {
             DiskError::InvalidConfig(format!(
                 "failed to reserve {queue_depth} IOCP overlapped slots"
@@ -233,7 +264,7 @@ impl IocpWorker {
         })?;
         for _ in 0..queue_depth {
             let read_buf = AlignedBuf::new(block_size, alignment, alignment)?;
-            slots.push(Box::new(OverlappedSlot {
+            slots.push(PinnedSlot::from_slot(OverlappedSlot {
                 overlapped: OVERLAPPED::default(),
                 read_buf,
                 in_flight: false,
@@ -328,7 +359,7 @@ impl IocpWorker {
                 self.block_size_u64
             )));
         };
-        if request_end > file_size || offset % self.alignment_u64 != 0 {
+        if request_end > file_size || !offset.is_multiple_of(self.alignment_u64) {
             if let Some(block_idx) = pool_block_idx {
                 self.release_pool_block(block_idx);
             }
@@ -570,9 +601,7 @@ impl IocpWorker {
         }
         self.slots = kept;
         self.free_slots.clear();
-        for in_use in &mut self.pool_in_use {
-            *in_use = false;
-        }
+        self.pool_in_use.fill(false);
         self.in_flight = 0;
     }
 

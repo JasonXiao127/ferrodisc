@@ -1,6 +1,8 @@
 //! End-to-end 16 MiB smoke test and cancel-drain test for the bench engines.
 
-use ferrodisc_bench::{run_benchmark, run_benchmark_with_engine};
+use ferrodisc_bench::run_benchmark;
+#[cfg(target_os = "linux")]
+use ferrodisc_bench::run_benchmark_with_engine;
 use ferrodisc_core::{
     AccessPattern, BenchConfig, BenchEvent, BenchPhaseSpec, DiskError, DurabilityMode, FillMode,
 };
