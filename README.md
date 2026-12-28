@@ -3,7 +3,7 @@
 A portable, zero-bloat native Rust utility unifying **S.M.A.R.T. drive health** and **direct-I/O storage benchmarking** (desktop GUI + headless CLI) — designed as a clean alternative to CrystalDiskMark and CrystalDiskInfo.
 
 - **Tier 1 (primary):** Windows (x64, ARM64) & Linux (x64, ARM64)
-- **Tier 2 (compile-clean stub):** macOS (Apple Silicon / Intel)
+- **Tier 2 (compile-clean stub):** macOS (Apple Silicon / Intel) (no live testing yet) 
 
 ![ferroDisc benchmark view (light theme)](crates/ui/tests/snapshots/03_bench_completed_light.png)
 
