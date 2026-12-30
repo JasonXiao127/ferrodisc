@@ -6,7 +6,7 @@ Flatpak manifest and metadata for `io.github.JasonXiao127.FerroDisc`, targeting 
 
 | File | Purpose |
 | --- | --- |
-| `io.github.JasonXiao127.FerroDisc.yml` | Flatpak manifest (`org.freedesktop.Platform` / `Sdk` 24.08, `rust-stable` SDK extension) |
+| `io.github.JasonXiao127.FerroDisc.yml` | Flatpak manifest (`org.freedesktop.Platform` / `Sdk` 25.08, `rust-stable` SDK extension) |
 | `io.github.JasonXiao127.FerroDisc.desktop` | XDG desktop entry |
 | `io.github.JasonXiao127.FerroDisc.metainfo.xml` | AppStream metainfo |
 | `icons/io.github.JasonXiao127.FerroDisc.svg` | 64x64 scalable app icon (procedural design from `crates/ui/src/icon.rs`) |
@@ -32,13 +32,13 @@ Flatpak manifest and metadata for `io.github.JasonXiao127.FerroDisc`, targeting 
 
 ## Runtime pinning
 
-The manifest pins `runtime-version: '24.08'` (with `org.freedesktop.Sdk.Extension.rust-stable` on the same branch). Verify that the chosen `org.freedesktop.Sdk.Extension.rust-stable` branch provides Rust 1.95.0+ (the workspace MSRV); bump `runtime-version` if a newer Freedesktop branch is needed. If your installed runtime/SDK differs, update `runtime-version` in the manifest or install the matching branches.
+The manifest pins `runtime-version: '25.08'` (with `org.freedesktop.Sdk.Extension.rust-stable` on the same branch). Freedesktop SDK 25.08.12+ provides Rust 1.95.0+ (the workspace MSRV); bump `runtime-version` if a newer Freedesktop branch is needed. If your installed runtime/SDK differs, update `runtime-version` in the manifest or install the matching branches.
 
 ```sh
 flatpak install --user flathub \
-  org.freedesktop.Platform//24.08 \
-  org.freedesktop.Sdk//24.08 \
-  org.freedesktop.Sdk.Extension.rust-stable//24.08
+  org.freedesktop.Platform//25.08 \
+  org.freedesktop.Sdk//25.08 \
+  org.freedesktop.Sdk.Extension.rust-stable//25.08
 ```
 
 ## Generate `cargo-sources.json`
@@ -53,6 +53,8 @@ python3 flatpak-cargo-generator.py Cargo.lock -o flatpak/cargo-sources.json
 
 The generated file is referenced as `cargo-sources.json` relative to the manifest directory; commit it alongside the manifest for reproducible builds.
 
+In CI, `.github/workflows/release.yml` generates `flatpak/cargo-sources.json` from `Cargo.lock` and builds `ferrodisc-linux-x86_64.flatpak` automatically during release runs.
+
 ## Build and install locally on Bazzite
 
 Build with the `org.flatpak.Builder` Flatpak from Flathub; do **not** layer build tools with `rpm-ostree`.
@@ -65,7 +67,7 @@ flatpak install --user -y flathub org.flatpak.Builder
 flatpak run --command=flatpak-builder org.flatpak.Builder --user --install --force-clean build-dir flatpak/io.github.JasonXiao127.FerroDisc.yml
 ```
 
-The manifest's local source uses `type: dir` with `path: ..`, which flatpak-builder resolves relative to the manifest directory (`flatpak/`), i.e. the repository root. Build artifacts (`builddir`, `repo`, `target`, etc.) are skipped by the manifest.
+The manifest's local source uses `type: dir` with `path: ..`, which flatpak-builder resolves relative to the manifest directory (`flatpak/`), i.e. the repository root. Build artifacts (`builddir`, `repo`, `dist`, `flatpak-repo`, `target`, etc.) are skipped by the manifest.
 
 ## Run GUI and CLI
 

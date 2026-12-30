@@ -1,7 +1,10 @@
 name: Release
 
-# Tier 1 release artifacts: Linux (x64 + ARM64) and Windows (x64 + ARM64).
-# macOS is Tier 2 (compile-checked in ci.yml) and is intentionally not packaged here.
+# Release artifacts:
+# - Linux x64 / ARM64: ferrodisc-linux-{x86_64,aarch64}.tar.gz
+# - Linux x64 Flatpak: ferrodisc-linux-x86_64.flatpak
+# - Windows x64 / ARM64: ferrodisc-windows-{x86_64,aarch64}.zip
+# - macOS ARM64: ferrodisc-macos-aarch64.tar.gz (Tier 2 compile-clean stub)
 # Binaries are never packed with UPX or any other packer; the release profile strips symbols.
 
 on:
@@ -97,6 +100,11 @@ jobs:
             os: windows-latest
             target: aarch64-pc-windows-msvc
             archive: zip
+          # macOS ARM64 is a Tier 2 compile-clean stub packaged for completeness.
+          - artifact: ferrodisc-macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -133,8 +141,8 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build release binaries
         run: cargo build --workspace --release --target ${{ matrix.target }} --locked
-      - name: Package binaries (Linux)
-        if: runner.os == 'Linux'
+      - name: Package binaries (Linux / macOS)
+        if: runner.os == 'Linux' || runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
@@ -164,9 +172,77 @@ jobs:
           path: dist/${{ matrix.artifact }}.${{ matrix.archive }}
           if-no-files-found: error
 
+  flatpak:
+    name: build (ferrodisc-linux-x86_64.flatpak)
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host tools
+        run: sudo apt-get update && sudo apt-get install -y flatpak flatpak-builder desktop-file-utils appstream python3-venv
+      - name: Allow unprivileged user namespaces for bubblewrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Validate Flatpak metadata
+        run: |
+          set -euo pipefail
+          desktop-file-validate flatpak/io.github.JasonXiao127.FerroDisc.desktop
+          appstreamcli validate --no-net --explain flatpak/io.github.JasonXiao127.FerroDisc.metainfo.xml
+          python3 -c 'import xml.etree.ElementTree as ET; ET.parse("flatpak/io.github.JasonXiao127.FerroDisc.metainfo.xml"); ET.parse("flatpak/icons/io.github.JasonXiao127.FerroDisc.svg")'
+      - name: Configure Flathub and install runtime/SDK/Rust extension
+        run: |
+          set -euo pipefail
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08 org.freedesktop.Sdk.Extension.rust-stable//25.08
+      - name: Verify Flatpak Rust extension meets MSRV 1.95.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$({
+            flatpak run --user --command=sh org.freedesktop.Sdk//25.08 \
+              -c '/usr/lib/sdk/rust-stable/bin/rustc --version'
+          } | awk '{print $2}')"
+          echo "Flatpak SDK rustc version: $version"
+          python3 - "$version" <<'PY'
+          import sys
+
+          version = sys.argv[1]
+          parsed = tuple(int(part.split("-")[0]) for part in version.split(".")[:3])
+          if parsed < (1, 95, 0):
+              raise SystemExit(f"Flatpak Rust extension {version} is below required MSRV 1.95.0")
+          PY
+      - name: Generate flatpak/cargo-sources.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fp-venv"
+          source "$RUNNER_TEMP/fp-venv/bin/activate"
+          pip install --disable-pip-version-check aiohttp tomlkit PyYAML
+          git clone --depth 1 https://github.com/flatpak/flatpak-builder-tools.git "$RUNNER_TEMP/flatpak-builder-tools"
+          python3 "$RUNNER_TEMP/flatpak-builder-tools/cargo/flatpak-cargo-generator.py" Cargo.lock -o flatpak/cargo-sources.json
+      - name: Build and export Flatpak repo
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          flatpak-builder --force-clean --user --disable-rofiles-fuse --repo=flatpak-repo build-dir flatpak/io.github.JasonXiao127.FerroDisc.yml
+          flatpak build-bundle flatpak-repo dist/ferrodisc-linux-x86_64.flatpak io.github.JasonXiao127.FerroDisc
+          ls -lh dist/ferrodisc-linux-x86_64.flatpak
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/ferrodisc-linux-x86_64.flatpak
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferrodisc-linux-x86_64-flatpak
+          path: dist/ferrodisc-linux-x86_64.flatpak
+          if-no-files-found: error
+
   release:
     name: checksums and GitHub Release
-    needs: [audit, build]
+    needs: [audit, build, flatpak]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -182,7 +258,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum ferrodisc-*.tar.gz ferrodisc-*.zip | sort -k2 > SHA256SUMS.txt
+          sha256sum ferrodisc-*.tar.gz ferrodisc-*.zip ferrodisc-*.flatpak | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Upload SHA256SUMS.txt
         uses: actions/upload-artifact@v4
@@ -202,4 +278,5 @@ jobs:
             --generate-notes \
             dist/ferrodisc-*.tar.gz \
             dist/ferrodisc-*.zip \
+            dist/ferrodisc-*.flatpak \
             dist/SHA256SUMS.txt

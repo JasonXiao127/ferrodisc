@@ -28,9 +28,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Install Linux Mesa Vulkan drivers
+      - name: Install Linux Mesa Vulkan drivers and Flatpak metadata tools
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers desktop-file-utils appstream
+      - name: Validate Flatpak metadata
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          desktop-file-validate flatpak/io.github.JasonXiao127.FerroDisc.desktop
+          appstreamcli validate --no-net --explain flatpak/io.github.JasonXiao127.FerroDisc.metainfo.xml
+          python3 -c 'import xml.etree.ElementTree as ET; ET.parse("flatpak/io.github.JasonXiao127.FerroDisc.metainfo.xml"); ET.parse("flatpak/icons/io.github.JasonXiao127.FerroDisc.svg")'
       - uses: Swatinem/rust-cache@v2
       - name: cargo check (macOS Tier 2 stub)
         if: matrix.full_gates == false
