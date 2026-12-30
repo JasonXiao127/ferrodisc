@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.JasonXiao127.FerroDisc</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>ferroDisc</name>
+  <summary>S.M.A.R.T. drive health and direct-I/O storage benchmarking</summary>
+  <description>
+    <p>ferroDisc unifies S.M.A.R.T. drive health monitoring and direct-I/O storage benchmarking in a native desktop GUI and a headless CLI.</p>
+    <p>Inside the Flatpak sandbox, telemetry is limited to hwmon sensors and cached UDisks2 properties. Direct NVMe/SATA pass-through (ioctl access and smartctl) is unavailable in the sandbox.</p>
+    <p>Benchmarks run without root by writing and verifying a temporary file in the selected target directory, reporting throughput, latency percentiles, and temperature telemetry on a shared clock.</p>
+  </description>
+  <launchable type="desktop-id">io.github.JasonXiao127.FerroDisc.desktop</launchable>
+  <url type="homepage">https://github.com/JasonXiao127/ferrodisc</url>
+  <url type="bugtracker">https://github.com/JasonXiao127/ferrodisc/issues</url>
+  <developer id="io.github.JasonXiao127">
+    <name>JasonXiao127</name>
+  </developer>
+  <categories>
+    <category>System</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-25">
+      <description>
+        <p>Initial release with S.M.A.R.T. drive health monitoring, direct-I/O storage benchmarking, desktop GUI, and headless CLI.</p>
+      </description>
+    </release>
+  </releases>
+</component>

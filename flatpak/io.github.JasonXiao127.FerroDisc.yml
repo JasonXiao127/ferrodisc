@@ -1,0 +1,43 @@
+id: io.github.JasonXiao127.FerroDisc
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: ferrodisc-ui
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Direct O_DIRECT benchmarking on real mount paths, including
+  # /run/media/$USER/... and /var/mnt/... on Bazzite. Use --filesystem=home
+  # instead if benchmarking only files under $HOME is sufficient.
+  - --filesystem=host
+  - --system-talk-name=org.freedesktop.UDisks2
+modules:
+  - name: ferrodisc
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/ferrodisc/cargo
+    build-commands:
+      - cargo --offline build --release --workspace --locked
+      - install -Dm755 target/release/ferrodisc-ui /app/bin/ferrodisc-ui
+      - install -Dm755 target/release/ferrodisc /app/bin/ferrodisc
+      - install -Dm644 flatpak/io.github.JasonXiao127.FerroDisc.desktop /app/share/applications/io.github.JasonXiao127.FerroDisc.desktop
+      - install -Dm644 flatpak/io.github.JasonXiao127.FerroDisc.metainfo.xml /app/share/metainfo/io.github.JasonXiao127.FerroDisc.metainfo.xml
+      - install -Dm644 flatpak/icons/io.github.JasonXiao127.FerroDisc.svg /app/share/icons/hicolor/scalable/apps/io.github.JasonXiao127.FerroDisc.svg
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .git
+          - .flatpak-builder
+          - .opencode
+          - build-dir
+          - builddir
+          - repo
+          - target
+      - cargo-sources.json

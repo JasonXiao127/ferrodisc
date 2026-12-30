@@ -55,8 +55,14 @@ jobs:
         run: cargo fmt --all -- --check
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: cargo test
+      - name: cargo test (Linux incl. UI snapshots)
+        if: runner.os == 'Linux'
         run: cargo test --workspace --locked
+      - name: cargo test (Windows unit + integration; UI snapshots baselined on Linux)
+        if: runner.os == 'Windows'
+        run: |
+          cargo test --workspace --locked --lib --bins
+          cargo test -p ferrodisc-bench --locked --test engine_smoke
 
   build:
     name: build (${{ matrix.artifact }})

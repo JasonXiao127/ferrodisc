@@ -3,6 +3,7 @@
 pub mod app;
 pub mod fonts;
 pub mod mock;
+pub mod sandbox;
 pub mod settings;
 pub mod state;
 pub mod theme;

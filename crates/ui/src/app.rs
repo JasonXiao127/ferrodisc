@@ -188,7 +188,17 @@ impl App {
         self.start_benchmark_config(config);
     }
 
-    fn start_benchmark_config(&mut self, mut config: BenchConfig) {
+    fn start_benchmark_config(&mut self, config: BenchConfig) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        self.start_benchmark_config_with_env(config, crate::sandbox::is_flatpak(), home.as_deref());
+    }
+
+    fn start_benchmark_config_with_env(
+        &mut self,
+        mut config: BenchConfig,
+        flatpak: bool,
+        home: Option<&std::path::Path>,
+    ) {
         if self.state.is_bench_active() {
             return;
         }
@@ -205,16 +215,20 @@ impl App {
             )));
             return;
         };
-        self.state.controls.target_dir = target_mount.path.clone();
-        config.target_dir = target_mount.path;
-        let available = target_mount.available_bytes;
-        let required = ui_fmt::required_free_bytes(config.test_file_size_bytes);
-        if available < required {
-            self.state.bench_error = Some(DiskError::InsufficientSpace {
-                required_bytes: required,
-                available_bytes: available,
-            });
-            return;
+        let target_path = benchmark_target_path(&target_mount.path, flatpak, home);
+        let redirected = target_path != target_mount.path;
+        self.state.controls.target_dir = target_path.clone();
+        config.target_dir = target_path;
+        if !redirected {
+            let available = target_mount.available_bytes;
+            let required = ui_fmt::required_free_bytes(config.test_file_size_bytes);
+            if available < required {
+                self.state.bench_error = Some(DiskError::InsufficientSpace {
+                    required_bytes: required,
+                    available_bytes: available,
+                });
+                return;
+            }
         }
         if let Err(error) = validate_config(&config) {
             self.state.bench_error = Some(error);
@@ -316,6 +330,7 @@ impl App {
                     status.smart.as_ref(),
                     self.state.settings.allow_smartctl_fallback,
                     cfg!(windows),
+                    crate::sandbox::is_flatpak(),
                 ),
             )
         });
@@ -2578,15 +2593,35 @@ fn resolve_target_mount(status: &DriveStatus, target_dir: &std::path::Path) -> O
         .cloned()
 }
 
+/// Pick the benchmark target path, preferring a non-empty `$HOME` over the read-only Flatpak
+/// sandbox root `/`. Secondary mounts are always preserved.
+fn benchmark_target_path(
+    mount_path: &std::path::Path,
+    flatpak: bool,
+    home: Option<&std::path::Path>,
+) -> PathBuf {
+    let home = home.filter(|path| !path.as_os_str().is_empty());
+    if flatpak
+        && mount_path == std::path::Path::new("/")
+        && let Some(home) = home
+    {
+        return home.to_path_buf();
+    }
+    mount_path.to_path_buf()
+}
+
 fn elevation_banner_for(
     drive: &PhysicalDrive,
     snapshot: Option<&SmartSnapshot>,
     allow_smartctl_fallback: bool,
     windows: bool,
+    flatpak: bool,
 ) -> Option<ElevationBanner> {
     let degradation = snapshot.and_then(|snapshot| snapshot.degradation);
     if degradation == Some(DegradationReason::PermissionDenied) {
-        return Some(if windows {
+        return Some(if flatpak && !windows {
+            ElevationBanner::flatpak_sandbox()
+        } else if windows {
             ElevationBanner::windows_uac()
         } else {
             ElevationBanner::linux_udev()
@@ -2595,7 +2630,11 @@ fn elevation_banner_for(
     if degradation == Some(DegradationReason::UsbBridgeUnsupported)
         || (drive.bus == BusType::UsbBridge && !allow_smartctl_fallback)
     {
-        return Some(ElevationBanner::usb_smartctl());
+        return Some(if flatpak && !windows {
+            ElevationBanner::flatpak_sandbox()
+        } else {
+            ElevationBanner::usb_smartctl()
+        });
     }
     None
 }
@@ -4208,10 +4247,191 @@ mod tests {
         harness.run();
         let app = harness.state_mut();
         app.state_mut().controls.target_dir = PathBuf::from("/not/a/real/mount");
-        app.start_benchmark();
+        let config = app.current_config();
+        app.start_benchmark_config_with_env(config, false, None);
         assert_eq!(app.state().controls.target_dir, PathBuf::from("/"));
         assert!(app.state().bench_error.is_none());
         assert!(app.state().is_bench_active());
+    }
+
+    #[test]
+    fn benchmark_start_flatpak_redirect_to_home_skips_stale_root_space_check() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(theme::WINDOW_WIDTH, theme::WINDOW_HEIGHT))
+            .build_eframe(|cc| App::mock(cc, MockScenario::IdleDark));
+        harness.run();
+        let app = harness.state_mut();
+        let selected_id = match app.state().selected_drive.clone() {
+            Some(id) => id,
+            None => panic!("selected drive missing"),
+        };
+        let mut root = match app
+            .state()
+            .selected_drive_status()
+            .and_then(|status| status.drive.mount_points.first().cloned())
+        {
+            Some(mount) => mount,
+            None => panic!("primary mount missing"),
+        };
+        root.path = PathBuf::from("/");
+        root.available_bytes = 1_000;
+        if let Some(status) = app
+            .state_mut()
+            .drives
+            .iter_mut()
+            .find(|status| status.drive.id == selected_id)
+        {
+            status.drive.mount_points = vec![root];
+        }
+        app.state_mut().controls.target_dir = PathBuf::from("/");
+        app.state_mut().controls.size_bytes = 1_024 * 1_024 * 1_024;
+        let config = app.current_config();
+        app.start_benchmark_config_with_env(
+            config,
+            true,
+            Some(std::path::Path::new("/home/alice")),
+        );
+        assert_eq!(
+            app.state().controls.target_dir,
+            PathBuf::from("/home/alice")
+        );
+        assert!(app.state().bench_error.is_none());
+        assert!(app.state().is_bench_active());
+    }
+
+    #[test]
+    fn benchmark_start_flatpak_unmatched_target_falls_back_to_home() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(theme::WINDOW_WIDTH, theme::WINDOW_HEIGHT))
+            .build_eframe(|cc| App::mock(cc, MockScenario::IdleDark));
+        harness.run();
+        let app = harness.state_mut();
+        let selected_id = match app.state().selected_drive.clone() {
+            Some(id) => id,
+            None => panic!("selected drive missing"),
+        };
+        let mut root = match app
+            .state()
+            .selected_drive_status()
+            .and_then(|status| status.drive.mount_points.first().cloned())
+        {
+            Some(mount) => mount,
+            None => panic!("primary mount missing"),
+        };
+        root.path = PathBuf::from("/");
+        root.available_bytes = 1_000;
+        if let Some(status) = app
+            .state_mut()
+            .drives
+            .iter_mut()
+            .find(|status| status.drive.id == selected_id)
+        {
+            status.drive.mount_points = vec![root];
+        }
+        app.state_mut().controls.target_dir = PathBuf::from("/not/a/real/mount");
+        app.state_mut().controls.size_bytes = 1_024 * 1_024 * 1_024;
+        let config = app.current_config();
+        app.start_benchmark_config_with_env(
+            config,
+            true,
+            Some(std::path::Path::new("/home/alice")),
+        );
+        assert_eq!(
+            app.state().controls.target_dir,
+            PathBuf::from("/home/alice")
+        );
+        assert!(app.state().bench_error.is_none());
+        assert!(app.state().is_bench_active());
+    }
+
+    #[test]
+    fn benchmark_start_flatpak_secondary_mount_still_checks_space() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(theme::WINDOW_WIDTH, theme::WINDOW_HEIGHT))
+            .build_eframe(|cc| App::mock(cc, MockScenario::IdleDark));
+        harness.run();
+        let app = harness.state_mut();
+        let selected_id = match app.state().selected_drive.clone() {
+            Some(id) => id,
+            None => panic!("selected drive missing"),
+        };
+        let mut secondary = match app
+            .state()
+            .selected_drive_status()
+            .and_then(|status| status.drive.mount_points.first().cloned())
+        {
+            Some(mount) => mount,
+            None => panic!("primary mount missing"),
+        };
+        secondary.path = PathBuf::from("/mnt/archive");
+        secondary.available_bytes = 1_000;
+        if let Some(status) = app
+            .state_mut()
+            .drives
+            .iter_mut()
+            .find(|status| status.drive.id == selected_id)
+        {
+            status.drive.mount_points = vec![secondary];
+        }
+        app.state_mut().controls.target_dir = PathBuf::from("/not/a/real/mount");
+        app.state_mut().controls.size_bytes = 1_024 * 1_024 * 1_024;
+        let config = app.current_config();
+        app.start_benchmark_config_with_env(
+            config,
+            true,
+            Some(std::path::Path::new("/home/alice")),
+        );
+        assert_eq!(
+            app.state().controls.target_dir,
+            PathBuf::from("/mnt/archive")
+        );
+        let required = ui_fmt::required_free_bytes(1_024 * 1_024 * 1_024);
+        assert!(matches!(
+            app.state().bench_error.as_ref(),
+            Some(DiskError::InsufficientSpace {
+                required_bytes,
+                available_bytes,
+            }) if *required_bytes == required && *available_bytes == 1_000
+        ));
+        assert!(!app.state().is_bench_active());
+    }
+
+    #[test]
+    fn benchmark_target_path_prefers_home_for_flatpak_root_fallback() {
+        let root = std::path::Path::new("/");
+        let home = std::path::Path::new("/home/alice");
+
+        assert_eq!(
+            benchmark_target_path(root, true, Some(home)),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(benchmark_target_path(root, true, None), PathBuf::from("/"));
+        assert_eq!(
+            benchmark_target_path(root, true, Some(std::path::Path::new(""))),
+            PathBuf::from("/")
+        );
+    }
+
+    #[test]
+    fn benchmark_target_path_preserves_flatpak_secondary_mount() {
+        let secondary = std::path::Path::new("/mnt/archive");
+        let home = std::path::Path::new("/home/alice");
+
+        assert_eq!(
+            benchmark_target_path(secondary, true, Some(home)),
+            PathBuf::from("/mnt/archive")
+        );
+    }
+
+    #[test]
+    fn benchmark_target_path_preserves_root_outside_flatpak() {
+        let root = std::path::Path::new("/");
+        let home = std::path::Path::new("/home/alice");
+
+        assert_eq!(
+            benchmark_target_path(root, false, Some(home)),
+            PathBuf::from("/")
+        );
     }
 
     #[test]
@@ -4235,30 +4455,96 @@ mod tests {
             None => panic!("mock USB drive missing"),
         };
         let mut snapshot = mock.read_smart(&internal, ferrodisc_core::SmartReadOptions::default());
-        assert!(elevation_banner_for(&internal, Some(&snapshot), true, true).is_none());
+        assert!(elevation_banner_for(&internal, Some(&snapshot), true, true, false).is_none());
         snapshot.degradation = Some(DegradationReason::PermissionDenied);
         snapshot.source = TelemetrySource::Unavailable;
         assert_eq!(
-            elevation_banner_for(&internal, Some(&snapshot), true, true).map(|banner| banner.kind),
+            elevation_banner_for(&internal, Some(&snapshot), true, true, false)
+                .map(|banner| banner.kind),
             Some(ElevationBannerKind::WindowsUac)
         );
         assert_eq!(
-            elevation_banner_for(&internal, Some(&snapshot), true, false).map(|banner| banner.kind),
+            elevation_banner_for(&internal, Some(&snapshot), true, false, false)
+                .map(|banner| banner.kind),
             Some(ElevationBannerKind::LinuxUdev)
         );
 
         let mut usb_snapshot = mock.read_smart(&usb, ferrodisc_core::SmartReadOptions::default());
         usb_snapshot.degradation = Some(DegradationReason::UsbBridgeUnsupported);
         assert_eq!(
-            elevation_banner_for(&usb, Some(&usb_snapshot), true, false).map(|banner| banner.kind),
+            elevation_banner_for(&usb, Some(&usb_snapshot), true, false, false)
+                .map(|banner| banner.kind),
             Some(ElevationBannerKind::UsbBridgeSmartctl)
         );
         usb_snapshot.degradation = None;
         assert_eq!(
-            elevation_banner_for(&usb, Some(&usb_snapshot), false, false).map(|banner| banner.kind),
+            elevation_banner_for(&usb, Some(&usb_snapshot), false, false, false)
+                .map(|banner| banner.kind),
             Some(ElevationBannerKind::UsbBridgeSmartctl)
         );
-        assert!(elevation_banner_for(&usb, Some(&usb_snapshot), true, false).is_none());
+        assert!(elevation_banner_for(&usb, Some(&usb_snapshot), true, false, false).is_none());
+    }
+
+    #[test]
+    fn flatpak_elevation_banner_uses_sandbox_guidance_on_linux_only() {
+        let mock = Mock::new();
+        let drives = mock.discover_drives();
+        let internal = match drives
+            .iter()
+            .find(|drive| drive.bus == BusType::Nvme)
+            .cloned()
+        {
+            Some(drive) => drive,
+            None => panic!("mock NVMe drive missing"),
+        };
+        let usb = match drives
+            .iter()
+            .find(|drive| drive.bus == BusType::UsbBridge)
+            .cloned()
+        {
+            Some(drive) => drive,
+            None => panic!("mock USB drive missing"),
+        };
+        let mut snapshot = mock.read_smart(&internal, ferrodisc_core::SmartReadOptions::default());
+        assert!(elevation_banner_for(&internal, Some(&snapshot), true, false, true).is_none());
+        snapshot.degradation = Some(DegradationReason::PermissionDenied);
+        let banner = match elevation_banner_for(&internal, Some(&snapshot), true, false, true) {
+            Some(banner) => banner,
+            None => panic!("flatpak sandbox banner missing"),
+        };
+        assert_eq!(banner.kind, ElevationBannerKind::FlatpakSandbox);
+        assert!(banner.command.is_none());
+        assert!(banner.message.contains("Flatpak sandbox"));
+        assert_eq!(
+            elevation_banner_for(&internal, Some(&snapshot), true, true, true)
+                .map(|banner| banner.kind),
+            Some(ElevationBannerKind::WindowsUac)
+        );
+
+        let mut usb_snapshot = mock.read_smart(&usb, ferrodisc_core::SmartReadOptions::default());
+        usb_snapshot.degradation = Some(DegradationReason::UsbBridgeUnsupported);
+        assert_eq!(
+            elevation_banner_for(&usb, Some(&usb_snapshot), true, false, true)
+                .map(|banner| banner.kind),
+            Some(ElevationBannerKind::FlatpakSandbox)
+        );
+        assert_eq!(
+            elevation_banner_for(&usb, Some(&usb_snapshot), true, true, true)
+                .map(|banner| banner.kind),
+            Some(ElevationBannerKind::UsbBridgeSmartctl)
+        );
+        usb_snapshot.degradation = None;
+        assert_eq!(
+            elevation_banner_for(&usb, Some(&usb_snapshot), false, false, true)
+                .map(|banner| banner.kind),
+            Some(ElevationBannerKind::FlatpakSandbox)
+        );
+        assert!(elevation_banner_for(&usb, Some(&usb_snapshot), true, false, true).is_none());
+        assert_eq!(
+            elevation_banner_for(&internal, Some(&snapshot), true, false, false)
+                .map(|banner| banner.kind),
+            Some(ElevationBannerKind::LinuxUdev)
+        );
     }
 
     #[test]

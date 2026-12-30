@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 const SYS_BLOCK: &str = "/sys/block";
 const SYS_CLASS_BLOCK: &str = "/sys/class/block";
 const SYS_CLASS_NVME: &str = "/sys/class/nvme";
+const SYS_DEV_BLOCK: &str = "/sys/dev/block";
 const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 
 /// Discover physical block drives and their backing mount targets.
@@ -366,6 +367,7 @@ fn read_sysfs_u64(path: &Path) -> Option<u64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MountInfoEntry {
     pub mount_point: String,
+    pub major_minor: String,
     pub fs_type: String,
     pub mount_source: String,
 }
@@ -381,6 +383,9 @@ pub(crate) fn parse_mountinfo(content: &str) -> Vec<MountInfoEntry> {
         let Some(separator) = fields.iter().position(|field| *field == "-") else {
             continue;
         };
+        let Some(major_minor) = fields.get(2) else {
+            continue;
+        };
         let Some(mount_point) = fields.get(4) else {
             continue;
         };
@@ -392,6 +397,7 @@ pub(crate) fn parse_mountinfo(content: &str) -> Vec<MountInfoEntry> {
         };
         entries.push(MountInfoEntry {
             mount_point: unescape_mountinfo(mount_point),
+            major_minor: unescape_mountinfo(major_minor),
             fs_type: unescape_mountinfo(fs_type),
             mount_source: unescape_mountinfo(mount_source),
         });
@@ -443,7 +449,11 @@ fn mount_targets_by_disk() -> HashMap<String, Vec<MountTarget>> {
         if !entry.mount_source.starts_with("/dev/") {
             continue;
         }
-        let Some(block_name) = canonical_block_name(&entry.mount_source) else {
+        let Some(block_name) = canonical_block_name(
+            &entry.mount_source,
+            &entry.major_minor,
+            Path::new(SYS_DEV_BLOCK),
+        ) else {
             continue;
         };
         let disks = resolve_whole_disks(&block_name);
@@ -475,14 +485,50 @@ fn mount_targets_by_disk() -> HashMap<String, Vec<MountTarget>> {
     by_disk
 }
 
-fn canonical_block_name(mount_source: &str) -> Option<String> {
-    let path = Path::new(mount_source);
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canonical
-        .file_name()
+fn canonical_block_name(
+    mount_source: &str,
+    major_minor: &str,
+    sys_dev_block_root: &Path,
+) -> Option<String> {
+    if let Ok(canonical) = fs::canonicalize(mount_source)
+        && let Some(name) = path_file_name(&canonical)
+    {
+        return Some(name);
+    }
+    if let Some(name) = sys_dev_block_name(major_minor, sys_dev_block_root) {
+        return Some(name);
+    }
+    path_file_name(Path::new(mount_source))
+}
+
+fn path_file_name(path: &Path) -> Option<String> {
+    path.file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .map(ToString::to_string)
+}
+
+/// Validate the mountinfo `major:minor` field shape (`digits:digits`) before using it as a path.
+fn is_valid_major_minor(value: &str) -> bool {
+    let Some((major, minor)) = value.split_once(':') else {
+        return false;
+    };
+    !major.is_empty()
+        && !minor.is_empty()
+        && major.bytes().all(|byte| byte.is_ascii_digit())
+        && minor.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Resolve a block device name via the `/sys/dev/block/<major>:<minor>` symlink.
+fn sys_dev_block_name(major_minor: &str, sys_dev_block_root: &Path) -> Option<String> {
+    if !is_valid_major_minor(major_minor) {
+        return None;
+    }
+    let link_path = sys_dev_block_root.join(major_minor);
+    let resolved = fs::canonicalize(&link_path)
+        .or_else(|_| fs::read_link(&link_path))
+        .ok()?;
+    path_file_name(&resolved)
 }
 
 /// Resolve a block device to one or more whole-disk names.
@@ -594,19 +640,127 @@ mod tests {
             "37 35 0:42 / / rw shared:3 - overlay overlay rw\n",
             "38 35 8:1 / /mnt/by\\011tab ro - xfs /dev/disk/by-uuid/abc\\040def ro\n",
             "39 35 8:2 / /mnt/missing rw -\n",
+            "-\n",
             "not a mountinfo line\n",
         );
         let entries = parse_mountinfo(content);
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].mount_point, "/mnt/data disk");
+        assert_eq!(entries[0].major_minor, "98:0");
         assert_eq!(entries[0].fs_type, "ext4");
         assert_eq!(entries[0].mount_source, "/dev/sda1");
         assert_eq!(entries[1].mount_point, "/");
+        assert_eq!(entries[1].major_minor, "0:42");
         assert_eq!(entries[1].fs_type, "overlay");
         assert_eq!(entries[1].mount_source, "overlay");
         assert_eq!(entries[2].mount_point, "/mnt/by\ttab");
+        assert_eq!(entries[2].major_minor, "8:1");
         assert_eq!(entries[2].fs_type, "xfs");
         assert_eq!(entries[2].mount_source, "/dev/disk/by-uuid/abc def");
+    }
+
+    #[derive(Debug)]
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_temp_dir(label: &str) -> std::io::Result<PathBuf> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ferrodisc-discovery-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn sys_dev_block_fallback_resolves_block_name() -> std::io::Result<()> {
+        let temp_root = unique_temp_dir("sys-dev-block")?;
+        let _guard = TempDirGuard(temp_root.clone());
+        let sys_dev_block_root = temp_root.join("sys/dev/block");
+        fs::create_dir_all(&sys_dev_block_root)?;
+
+        // Dangling link target: canonicalize fails, read_link fallback yields the name.
+        let expected_nvme = temp_root.join("devices/pci0000:00/block/nvme0n1/nvme0n1p2");
+        std::os::unix::fs::symlink(&expected_nvme, sys_dev_block_root.join("259:2"))?;
+
+        // Existing link target: canonicalize resolves it directly.
+        let existing_sda = temp_root.join("devices/pci0000:00/block/sda/sda1");
+        fs::create_dir_all(&existing_sda)?;
+        std::os::unix::fs::symlink(&existing_sda, sys_dev_block_root.join("8:1"))?;
+
+        assert_eq!(
+            sys_dev_block_name("259:2", &sys_dev_block_root).as_deref(),
+            Some("nvme0n1p2")
+        );
+        assert_eq!(
+            sys_dev_block_name("8:1", &sys_dev_block_root).as_deref(),
+            Some("sda1")
+        );
+
+        // A missing `/dev/disk/by-uuid/...` mount source falls back to sysfs.
+        assert_eq!(
+            canonical_block_name(
+                "/dev/disk/by-uuid/does-not-exist-for-ferrodisc-test",
+                "259:2",
+                &sys_dev_block_root,
+            )
+            .as_deref(),
+            Some("nvme0n1p2")
+        );
+
+        // Existing mount source canonicalizes directly and yields its block name.
+        fs::create_dir_all(temp_root.join("dev"))?;
+        let existing_source = temp_root.join("dev/sda1");
+        fs::write(&existing_source, b"")?;
+        let source_str = existing_source
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("temp path is not valid UTF-8"))?;
+        assert_eq!(
+            canonical_block_name(source_str, "8:1", &sys_dev_block_root).as_deref(),
+            Some("sda1")
+        );
+
+        // Missing symlink and malformed major:minor values must return None.
+        assert_eq!(sys_dev_block_name("259:3", &sys_dev_block_root), None);
+        for malformed in [
+            "",
+            "259",
+            "259:",
+            ":2",
+            "259:2:3",
+            "259:a",
+            "a:2",
+            "../etc",
+            "259:2/../../etc",
+            " 259:2",
+            "259:2 ",
+        ] {
+            assert_eq!(
+                sys_dev_block_name(malformed, &sys_dev_block_root),
+                None,
+                "malformed major:minor {malformed:?} should be rejected"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_fs_label_returns_none_for_missing_mount_source() {
+        assert_eq!(
+            lookup_fs_label("/nonexistent/ferrodisc-test-mount-source"),
+            None
+        );
+        assert_eq!(lookup_fs_label(""), None);
     }
 
     #[test]

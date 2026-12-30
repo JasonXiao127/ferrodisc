@@ -271,6 +271,7 @@ pub enum ElevationBannerKind {
     WindowsUac,
     LinuxUdev,
     UsbBridgeSmartctl,
+    FlatpakSandbox,
 }
 
 /// Conditional elevation/permission guidance shown under the header.
@@ -307,6 +308,15 @@ impl ElevationBanner {
             message: "USB bridge S.M.A.R.T. is limited; enable the smartctl fallback with:"
                 .to_string(),
             command: Some("smartctl -a --json=c /dev/sdX".to_string()),
+        }
+    }
+
+    pub fn flatpak_sandbox() -> Self {
+        Self {
+            kind: ElevationBannerKind::FlatpakSandbox,
+            message: "Flatpak sandbox: using hwmon and cached UDisks2 telemetry; direct S.M.A.R.T. pass-through is unavailable."
+                .to_string(),
+            command: None,
         }
     }
 }

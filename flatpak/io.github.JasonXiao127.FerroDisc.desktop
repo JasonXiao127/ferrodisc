@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ferroDisc
+GenericName=Drive Health and Benchmark
+Comment=Monitor S.M.A.R.T. drive health and benchmark storage throughput
+Exec=ferrodisc-ui
+Icon=io.github.JasonXiao127.FerroDisc
+Terminal=false
+Categories=System;Utility;
+Keywords=disk;drive;storage;smart;benchmark;nvme;ssd;hdd;
+StartupNotify=true

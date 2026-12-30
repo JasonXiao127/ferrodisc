@@ -103,14 +103,20 @@ pub struct SettingsStore {
 
 impl SettingsStore {
     /// Probe the executable directory for portability, otherwise use the OS config fallback.
+    ///
+    /// Flatpak sandboxes skip the portable probe and write to the host config path instead.
     pub fn resolve() -> Self {
-        match portable_settings_dir() {
-            Some(dir) => Self {
+        Self::resolve_with(crate::sandbox::is_flatpak())
+    }
+
+    fn resolve_with(skip_portable: bool) -> Self {
+        if !skip_portable && let Some(dir) = portable_settings_dir() {
+            return Self {
                 path: dir.join(SETTINGS_FILE_NAME),
-            },
-            None => Self {
-                path: fallback_settings_path(),
-            },
+            };
+        }
+        Self {
+            path: fallback_settings_path(),
         }
     }
 
@@ -358,6 +364,27 @@ mod tests {
         assert!(defaults.allow_smartctl_fallback);
         assert!(defaults.mask_serial_default);
         assert_eq!(defaults.theme, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn flatpak_settings_skip_portable_probe_and_use_fallback() {
+        let fallback = fallback_settings_path();
+        assert_eq!(SettingsStore::resolve_with(true).path(), fallback.as_path());
+
+        let expected_probe = portable_settings_dir()
+            .map(|dir| dir.join(SETTINGS_FILE_NAME))
+            .unwrap_or_else(|| fallback.clone());
+        assert_eq!(
+            SettingsStore::resolve_with(false).path(),
+            expected_probe.as_path()
+        );
+
+        let resolved = SettingsStore::resolve();
+        if crate::sandbox::is_flatpak() {
+            assert_eq!(resolved.path(), fallback.as_path());
+        } else {
+            assert_eq!(resolved.path(), expected_probe.as_path());
+        }
     }
 
     #[test]

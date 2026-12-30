@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 default = ["udisks2"]
-udisks2 = []
+udisks2 = ["dep:zbus"]
 
 [dependencies]
 ferrodisc-core = { workspace = true }
@@ -18,7 +18,7 @@ crossbeam-channel = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true }
 libc = { workspace = true }
-zbus = { workspace = true }
+zbus = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

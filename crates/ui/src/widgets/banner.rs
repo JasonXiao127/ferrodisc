@@ -194,6 +194,16 @@ fn show_elevation(
                 });
             });
         }
+        ElevationBannerKind::FlatpakSandbox => {
+            banner_panel(ui, "banner_elevation", c, |ui| {
+                if ui.small_button("Dismiss").clicked() {
+                    *dismiss = true;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    banner_text_row(ui, &elevation.message, c.text_secondary, false, None, c);
+                });
+            });
+        }
     }
 }
 
@@ -428,6 +438,18 @@ mod tests {
             banner.message,
             "S.M.A.R.T. needs read access; add a udev rule or run:"
         );
+    }
+
+    #[test]
+    fn flatpak_sandbox_banner_is_informational_without_command() {
+        let banner = ElevationBanner::flatpak_sandbox();
+        assert_eq!(banner.kind, ElevationBannerKind::FlatpakSandbox);
+        assert!(banner.command.is_none());
+        assert!(banner.message.contains("Flatpak sandbox"));
+        assert!(banner.message.contains("hwmon"));
+        assert!(banner.message.contains("UDisks2"));
+        assert!(banner.message.is_ascii());
+        assert!(!banner.message.contains("sudo"));
     }
 
     #[test]
