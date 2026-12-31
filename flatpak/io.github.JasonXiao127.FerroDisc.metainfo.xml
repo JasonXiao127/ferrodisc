@@ -13,12 +13,12 @@
   <launchable type="desktop-id">io.github.JasonXiao127.FerroDisc.desktop</launchable>
   <url type="homepage">https://github.com/JasonXiao127/ferrodisc</url>
   <url type="bugtracker">https://github.com/JasonXiao127/ferrodisc/issues</url>
-  <developer id="io.github.JasonXiao127">
+  <developer id="io.github.jasonxiao127">
     <name>JasonXiao127</name>
   </developer>
   <categories>
     <category>System</category>
-    <category>Utility</category>
+    <category>Monitor</category>
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
