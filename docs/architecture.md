@@ -50,7 +50,7 @@ ferrodisc/
 
 ### 2.2 Root `Cargo.toml`
 
-*(Toolchain: Rust stable **`1.100.1+`**, **`edition = "2024"`**, **`resolver = "3"`**, MSRV **`1.95.0`**. `default-features = false` is set in `[workspace.dependencies]` to avoid Cargo 1.99+ edition-2024 override quirks.)*
+*(Toolchain: verified with Rust stable **`1.100.1`**, **`edition = "2024"`**, **`resolver = "3"`**, MSRV **`1.95.0`**. `default-features = false` is set in `[workspace.dependencies]` to avoid Cargo 1.99+ edition-2024 override quirks.)*
 
 ```toml
 [workspace]
@@ -138,8 +138,18 @@ workspace = true
 /target
 **/tests/snapshots/**/*.diff.png
 **/tests/snapshots/**/*.new.png
+**/tests/snapshots/**/*.old.png
 .opencode/plans/
 .opencode/audit/
+.bench_*.tmp
+.settings*.tmp
+.settings.tmp.*
+.settings.probe*
+settings.json
+build-dir/
+.flatpak-builder/
+flatpak-repo/
+dist/
 ```
 
 ---
@@ -359,7 +369,7 @@ pub struct BenchReport {
     pub privacy_masked: bool,
     pub app_version: String,
     pub os_info: String,
-    pub engine_name: String,    // "linux-io_uring" | "linux-pread-fallback" | "win-iocp" | "mock"
+    pub engine_name: String,    // "linux-io_uring" | "linux-pread-fallback" | "win-iocp" | "macos" | "mock"
     pub drive: Option<PhysicalDrive>,
     pub config: BenchConfig,
     pub started_at_epoch_ms: u64,
@@ -421,7 +431,7 @@ pub trait SmartProvider: Send + Sync {
 
 ### 3.2 Remaining `crates/core/src/` Modules
 * **`presets.rs`:** `Default` (`1 GiB`: `SEQ1M Q8T1`, `SEQ1M Q1T1`, `RND4K Q32T1`, `RND4K Q1T1` R+W, `warmup=1000ms, duration=5000ms, passes=3`), `NvmeSsd` (`SEQ1M Q8T1`, `SEQ128K Q32T1`, `RND4K Q32T16`, `RND4K Q1T1`), `Peak` (`SEQ1M Q8T1`, `RND4K Q32T16`), `RealWorld` (`SEQ1M Q1T1`, `RND4K Q1T1`), `ThermalStress` (`16 GiB`, `SEQ1M Q8T1` write-only, `warmup=0ms, duration=120_000ms, passes=1`), `Custom`. Optional `mix_read_percent` appends a 3rd mixed phase per row.
-* **`validate.rs`:** **Pure structural (zero filesystem calls).** Enforces non-empty `phases`, `alignment >= 512`, `tick_interval >= 20`, power-of-two `block_size`/`alignment`, `block_size <= 64 MiB`, `block_size % alignment == 0`, `queue_depth >= 1`, `1 <= threads <= 64`, checked `(block_size * queue_depth * threads) <= 512 MiB`, `read_percent <= 100`, `duration_ms >= 1`, `passes >= 1`, `test_file_size % block_size == 0`, `test_file_size / block_size >= threads`.
+* **`validate.rs`:** **Pure structural (zero filesystem calls).** Enforces non-empty `phases`, `alignment >= 512`, `tick_interval >= 20`, power-of-two `block_size`/`alignment`, `block_size <= 64 MiB`, `block_size % alignment == 0`, `queue_depth >= 1`, `1 <= threads <= 64`, checked `(block_size * queue_depth * threads) <= 512 MiB`, `read_percent <= 100`, `1 <= duration_ms <= 7 days`, `warmup_ms <= 7 days`, `passes >= 1`, `test_file_size % block_size == 0`, `test_file_size / block_size >= threads`.
 * **`format.rs`:** `sanitize_f64` (`NaN`/`Inf` → `0.0`), `fmt_mb_s` ($10^6$), `fmt_mib_s` ($2^{20}$), `fmt_bytes_decimal`, `fmt_bytes_binary`, `fmt_iops`, `fmt_latency_us`, `fmt_temp`, `fmt_duration_hms`, `mask_serial`, `masked_drive`, `masked_report`.
 * **`thresholds.rs`:** `resolve_temp_thresholds(drive, smart) -> (warn_c, crit_c)` (valid `temp_warn_c`/`temp_crit_c` in `20..=120` w/ `warn < crit`; else HDD `(45.0, 55.0)`, SSD/NVMe `(65.0, 75.0)`).
 * **`export.rs`:** `SmartDelta`, `export_report_json`, `export_phases_csv` (`csv::Writer`, separate `label` + `direction` cols), `export_ticks_csv`, `format_summary_text`.
@@ -466,14 +476,14 @@ pub trait SmartProvider: Send + Sync {
   }
   ```
 * **`aligned_buf.rs`:** `std::alloc::Layout::from_size_align` (`max(4096 [macOS: 16384], logical_bs, STATX_DIOALIGN)`), `NonNull<u8>`, safe `Drop`, `Send + Sync`.
-* **`buffer_pool.rs`:** Single contiguous `AlignedBuf` sized `(16 * 1024 * 1024).max(max_block_size)`. Zero-copy writes: `let num_blocks = pool.len() / block_size; let offset = ((seq.wrapping_mul(7).wrapping_add(thread_id)) % num_blocks) * block_size;`.
-* **`tempfile.rs`:** `.bench_<pid>_<nonce>.tmp` (`O_EXCL`/`CREATE_NEW`). Free-space check: `size + max(size / 10, 128 MiB)` (`#[cfg(unix)]` `statvfs`, Windows `GetDiskFreeSpaceExW`). Panic hook registry + `Drop` unlink + `sweep_orphans(dir)` (**Unix:** guard `pid > 0 && pid <= i32::MAX as u32` before `libc::kill(pid as i32, 0) == ESRCH`; **Windows:** `OpenProcess`/`GetExitCodeProcess` via `Win32_System_Threading`; or mtime > 24 h). Linux: map `EINVAL` from `open(..., O_DIRECT)` → `DirectIoUnsupported` (`tmpfs` `/tmp`); try `FS_IOC_SETFLAGS` (`FS_NOCOW_FL`) on new empty Btrfs file. Windows: open creator handle with `FILE_SHARE_READ | FILE_SHARE_WRITE`, close before spawning workers (avoids error 32), issue `FSCTL_SET_COMPRESSION` with literal `0u16` (ignore non-NTFS errors).
+* **`buffer_pool.rs`:** Single contiguous `AlignedBuf` sized `max(16 MiB, max_block_size)`, expanded to cover the largest write phase's `block_size * queue_depth * threads` (power-of-two block count, bounded by 512 MiB; read-only phases need only one block). Zero-copy writes: `let num_blocks = pool.len() / block_size; let offset = ((seq.wrapping_mul(7).wrapping_add(thread_id)) % num_blocks) * block_size;`.
+* **`tempfile.rs`:** `.bench_<pid>_<nonce>.tmp` (`O_EXCL`/`CREATE_NEW`). Free-space check: `size + max(size / 10, 128 MiB)` (`#[cfg(unix)]` `statvfs`, Windows `GetDiskFreeSpaceExW`). Panic hook registry + `Drop` unlink + `sweep_orphans(dir)` for files whose owning PID is dead (**Unix:** guard `pid > 0 && pid <= i32::MAX as u32` before `libc::kill(pid as i32, 0) == ESRCH`; **Windows:** `OpenProcess`/`GetExitCodeProcess` via `Win32_System_Threading`, conservatively keeping access-denied/unknown PIDs alive; live processes' files are never unlinked by age). Linux: map `EINVAL` from `open(..., O_DIRECT)` → `DirectIoUnsupported` (`tmpfs` `/tmp`); try `FS_IOC_SETFLAGS` (`FS_NOCOW_FL`) on new empty Btrfs file. Windows: open creator handle with `FILE_SHARE_READ | FILE_SHARE_WRITE`, close before spawning workers (avoids error 32), issue `FSCTL_SET_COMPRESSION` with literal `0u16` (ignore non-NTFS errors).
 * **`histogram.rs`:** `hdrhistogram::Histogram<u64>` bounds `1..=60_000_000_000` ns, `sigfig = 3`, `saturating_record(ns.max(1))`; convert to `*_us` in `LatencyStats`.
 * **`workload.rs`:** `SEQ` disjoint slice `[t * num_blocks / threads, (t + 1) * num_blocks / threads)` (`u128`), wrap mod `slice_len`; `RND` seed `base_seed ^ (thread_id + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)`; assert `offset < test_file_size_bytes`.
 * **`runner.rs`:** (1) `validate_config` + `if !config.target_dir.is_dir()`, (2) orphan sweep + space + temp file + compression/CoW flags, (3) 1-block DirectIO probe (**seek/offset back to `0` before read-back**), (4) full direct-I/O PRNG pre-fill (never sparse `fallocate`/`SetEndOfFile`; check `cancel` & emit `Allocating` per 16 MiB) + emit `Flushing { phase_idx: None, elapsed_ms }` + flush + **close creator handle**, (5) `std::thread::scope` per phase, single time-bucket aggregator using actual monotonic `Instant` ns (`sanitize_f64`; emit warmup ticks w/ `is_warmup: true`, exclude from `PhaseSummary`; skip trailing `< 20 ms` bucket), emit `Flushing { phase_idx: Some(i), elapsed_ms }` + phase-end flush barrier, (6) return `Ok(BenchReport)` (SMART fields `None`).
 * **`engine/linux_uring.rs`:** `O_RDWR | O_DIRECT` (`| O_DSYNC` only if `WriteThrough`), `STATX_DIOALIGN`, 1 ring/thread, zero-copy pool writes, `is_warmup` slot tag. Call `submit_with_args(1, &SubmitArgs::new().timespec(&ts))` (50 ms) **only when `in_flight > 0 && ring.completion().is_empty()`**. Treat `-ETIME`/`-EINTR` as benign wakeups; retry `-EAGAIN`; validate `cqe.result() == block_size as i32`. Fallback to `linux_pread` on ring setup `ENOSYS`/`EPERM`/`EINVAL` or when `IORING_FEAT_EXT_ARG` is absent, latching `engine_name()` to `"linux-pread-fallback"`.
 * **`engine/linux_pread.rs`:** `"linux-pread-fallback"` threaded `O_DIRECT` `rustix::io::pread`/`pwrite`.
-* **`engine/win_iocp.rs`:** 1 handle + 1 IOCP per thread (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, `+ WRITE_THROUGH` only if requested, `FILE_SHARE_READ | FILE_SHARE_WRITE`, `OPEN_EXISTING`). `#[repr(C)] OverlappedSlot` w/ `OVERLAPPED` as field 0 in `Vec<Box<OverlappedSlot>>`. Zero `OVERLAPPED` each call; split full 64-bit offset (`Offset = offset as u32; OffsetHigh = (offset >> 32) as u32;`). Pass `None` for `lpNumberOfBytesTransferred`. **Do NOT set `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`**. In `GetQueuedCompletionStatus(..., 50)`, **always inspect `lpOverlapped`**: non-null → decrement `in_flight` even on `Err` (`ERROR_OPERATION_ABORTED` on cancel/drain). Verify `bytes_transferred == block_size`.
+* **`engine/win_iocp.rs`:** 1 handle + 1 IOCP per thread (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, `+ WRITE_THROUGH` only if requested, `FILE_SHARE_READ | FILE_SHARE_WRITE`, `OPEN_EXISTING`). `#[repr(C)] OverlappedSlot` w/ `OVERLAPPED` as field 0 in pinned `Box<OverlappedSlot>` slots (`PinnedSlot`). Zero `OVERLAPPED` each call; split full 64-bit offset (`Offset = offset as u32; OffsetHigh = (offset >> 32) as u32;`). Pass `None` for `lpNumberOfBytesTransferred`. **Do NOT set `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`**. In `GetQueuedCompletionStatus(..., 50)`, **always inspect `lpOverlapped`**: non-null → decrement `in_flight` even on `Err` (`ERROR_OPERATION_ABORTED` on cancel/drain). Verify `bytes_transferred == block_size`.
 * **`engine/macos.rs`:** Tier 2 stub (`F_NOCACHE` + `pread`/`pwrite` + `F_FULLFSYNC`, 16 KiB align).
 * **DMA Drain Safety (both OSes):** Drain guard drops **before** `BufferPool`/`OVERLAPPED` slots. Loop until `in_flight == 0`; if wedged > 5 s, `std::mem::forget` in-flight buffers/slots rather than freeing kernel-referenced memory.
 
@@ -511,7 +521,7 @@ pub trait SmartProvider: Send + Sync {
 
 * **CLI (`clap 4.6` + `ctrlc 3`):** Progress/warnings strictly on `stderr`; `--json` stdout is pure JSON. Pass `SmartReadOptions { fast_temp_only: false, avoid_waking_standby: false, allow_smartctl_fallback: true }` by default (add `--no-smartctl` if desired). Exit codes: `0` OK, `1` error, `2` bad args, `3` cancelled (`ctrlc` or `thermal_abort_c`), `4` `PermissionDenied`. Double `ctrlc`: 1st prints *"Cancelling and cleaning up temp file…"*, 2nd prints *"Waiting up to 5 s for kernel I/O drain…"*. Subcommands: `list [--json] [--mask-serial]`, `smart <drive-id> [--json] [--mask-serial]`, `bench <path> [--preset default|nvme|peak|realworld|thermal] [--size 1G] [--passes 3] [--duration-s 5] [--warmup-s 1] [--zero-fill] [--write-through] [--mix 70] [--thermal-abort-c 80] [--json <file|->] [--csv-dir <dir>] [--mask-serial]`.
 * **Parity Scripts:** Automated scripts compare `avg_mb_s` vs. `fio --ioengine=io_uring --direct=1` (Linux) and `diskspd.exe -Su -d10 -W1 -L` (Windows) within ±5%, with 10–15 s idle cooldown and alternated run order on writes. CrystalDiskMark comparison for `best_mb_s` is manual and is not automated by these scripts.
-* **CI/Release:** `ci.yml` sets least-privilege `permissions: contents: read`; Ubuntu (with `mesa-vulkan-drivers`) and Windows run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`; macOS runs `cargo check --workspace --locked` (Tier 2 stub). `release.yml` on `v*` tags gates builds on a `verify` fmt/clippy/test job and `cargo audit`; Linux x64 is built natively on `ubuntu-22.04` and Linux ARM64 is cross-compiled on `ubuntu-22.04` with `gcc-aarch64-linux-gnu` (glibc `2.35` floor), Windows x64/ARM64 use MSVC (no UPX), and artifacts include `SHA256SUMS.txt` plus `actions/attest-build-provenance`.
+* **CI/Release:** `ci.yml` sets least-privilege `permissions: contents: read`; Ubuntu (with `mesa-vulkan-drivers`) and Windows run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and Linux runs `cargo test --workspace --locked` while Windows runs `--lib --bins` plus the bench `engine_smoke` test; macOS runs `cargo check --workspace --locked` (Tier 2 stub). `release.yml` on `v*` tags gates builds on a `verify` fmt/clippy/test job and `cargo audit`; Linux x64 is built natively on `ubuntu-22.04` and Linux ARM64 is cross-compiled on `ubuntu-22.04` with `gcc-aarch64-linux-gnu` (glibc `2.35` floor), Flatpak builds a 25.08 bundle, Windows x64/ARM64 use MSVC (no UPX), macOS ARM64 builds the Tier 2 stub, and artifacts include `SHA256SUMS.txt` plus `actions/attest-build-provenance`.
 
 ---
 
@@ -529,5 +539,5 @@ pub trait SmartProvider: Send + Sync {
 | **T2.3** | Wire `list`/`smart` + `SmartReadOptions` + `run_start` + `thermal_abort_c` into `cli` | `cli bench --json` aligned `smart_before`/`after`/`thermal_samples` |
 | **T3.1** | `crates/ui/src/{state,worker,theme,fonts,settings,mock,app,main}.rs` | `--mock` launches cleanly; zero UI I/O; atomic settings; font fallbacks |
 | **T3.2** | `crates/ui/src/widgets/*` (custom painters, icons, stacked plots, modals, smart help) | Non-blocking close, `is_finite` + decimation, `SmartUpdated` coalesce, AccessKit labels, UAC/`udev` |
-| **T3.3** | `crates/ui/tests/ui_snapshots.rs` + `egui_mcp` inspection | 7 snapshots green; live widget tree verified |
+| **T3.3** | `crates/ui/tests/ui_snapshots.rs` + AccessKit widget-tree assertions | 7 snapshots green; live widget tree verified |
 | **T4.1** | `release.yml`, real UAC test; `Inter`/`JetBrains Mono` (+ OFL) bundled by default via `bundled-fonts` with `default_fonts` fallbacks (and `--no-default-features` fallback) plus procedural app icon | `clippy -D warnings`, dry-run release artifacts, `cargo audit` |

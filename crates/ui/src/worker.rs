@@ -4,6 +4,7 @@
 //! the UI thread. The UI sends [`UiCommand`] values and drains [`AppEvent`] values.
 
 use crate::settings::{MAX_POLL_INTERVAL_MS, MIN_POLL_INTERVAL_MS, SettingsStore, UserSettings};
+use crate::state::merge_smart_temperature_fields;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use egui::Context;
 use ferrodisc_core::{
@@ -171,6 +172,14 @@ impl Worker {
         self.shutdown_with_timeout(SHUTDOWN_DRAIN_TIMEOUT);
     }
 
+    /// Request an asynchronous shutdown without blocking the caller.
+    pub fn request_shutdown(&mut self, drain_timeout: Duration) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.cmd_tx.send(UiCommand::Shutdown { drain_timeout });
+            drop(handle);
+        }
+    }
+
     /// Drain pending worker writes for up to `drain_timeout`, then stop the manager thread.
     pub fn shutdown_with_timeout(&mut self, drain_timeout: Duration) {
         if let Some(handle) = self.handle.take() {
@@ -294,7 +303,10 @@ fn write_export_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     ))
 }
 
-/// Drain all currently queued events, coalescing `SmartUpdated` per [`DriveId`] (last wins).
+/// Drain all currently queued events, coalescing `SmartUpdated` per [`DriveId`].
+///
+/// Full snapshots replace older full snapshots and are never replaced by a queued
+/// temperature-only poll; temperature-only updates merge into a retained full snapshot.
 pub fn collect_pending_events(rx: &Receiver<AppEvent>) -> Vec<AppEvent> {
     let mut ordered: Vec<AppEvent> = Vec::new();
     let mut smart_slots: HashMap<DriveId, usize> = HashMap::new();
@@ -306,11 +318,26 @@ pub fn collect_pending_events(rx: &Receiver<AppEvent>) -> Vec<AppEvent> {
                 temperature_only,
             } => {
                 if let Some(index) = smart_slots.get(&drive_id).copied() {
-                    ordered[index] = AppEvent::SmartUpdated {
-                        drive_id,
-                        snapshot,
-                        temperature_only,
+                    let existing_temperature_only = match &ordered[index] {
+                        AppEvent::SmartUpdated {
+                            temperature_only, ..
+                        } => *temperature_only,
+                        _ => false,
                     };
+                    if !existing_temperature_only && temperature_only {
+                        if let AppEvent::SmartUpdated {
+                            snapshot: existing, ..
+                        } = &mut ordered[index]
+                        {
+                            merge_smart_temperature_fields(existing, &snapshot);
+                        }
+                    } else {
+                        ordered[index] = AppEvent::SmartUpdated {
+                            drive_id,
+                            snapshot,
+                            temperature_only,
+                        };
+                    }
                 } else {
                     let index = ordered.len();
                     smart_slots.insert(drive_id.clone(), index);
@@ -653,6 +680,19 @@ struct BenchJob {
 }
 
 fn run_bench_worker(job: BenchJob) {
+    let panic_sink = job.sink.clone();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_bench_worker_inner(job);
+    }));
+    if outcome.is_err() {
+        panic_sink.emit(AppEvent::BenchFailed(DiskError::Io {
+            os_code: None,
+            message: "benchmark worker panicked".to_string(),
+        }));
+    }
+}
+
+fn run_bench_worker_inner(job: BenchJob) {
     let BenchJob {
         smart,
         bench_factory,
@@ -848,6 +888,14 @@ impl ThermalPoller {
         };
         let abort = lock(&self.shared.abort).clone();
         (samples, abort)
+    }
+}
+
+impl Drop for ThermalPoller {
+    fn drop(&mut self) {
+        if let Some(stop_tx) = self.stop_tx.take() {
+            let _ = stop_tx.send(());
+        }
     }
 }
 
@@ -1277,6 +1325,53 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AppEvent::BenchFailed(DiskError::Cancelled)))
         );
+    }
+
+    #[test]
+    fn collect_pending_events_keeps_full_snapshot_when_temp_update_follows() {
+        let (tx, rx) = unbounded::<AppEvent>();
+        let drive = Mock::new()
+            .discover_drives()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("mock drive missing"));
+        let full = Mock::new().read_smart(&drive, SmartReadOptions::default());
+        let mut temp_only = Mock::new().read_smart(
+            &drive,
+            SmartReadOptions {
+                fast_temp_only: true,
+                ..SmartReadOptions::default()
+            },
+        );
+        assert!(temp_only.raw_attributes.is_empty());
+        temp_only.temp_celsius = Some(58.0);
+        let _ = tx.send(AppEvent::SmartUpdated {
+            drive_id: drive.id.clone(),
+            snapshot: full.clone(),
+            temperature_only: false,
+        });
+        let _ = tx.send(AppEvent::SmartUpdated {
+            drive_id: drive.id.clone(),
+            snapshot: temp_only,
+            temperature_only: true,
+        });
+        drop(tx);
+
+        let events = collect_pending_events(&rx);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AppEvent::SmartUpdated {
+                snapshot,
+                temperature_only,
+                ..
+            } => {
+                assert!(!temperature_only);
+                assert_eq!(snapshot.temp_celsius, Some(58.0));
+                assert_eq!(snapshot.raw_attributes.len(), full.raw_attributes.len());
+                assert_eq!(snapshot.total_bytes_written, full.total_bytes_written);
+            }
+            other => panic!("expected SmartUpdated, got {other:?}"),
+        }
     }
 
     #[test]

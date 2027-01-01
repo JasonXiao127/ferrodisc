@@ -96,7 +96,11 @@ fn run_io_loop(ctx: &mut WorkerContext<'_>, fd: RawFd, path: &Path) -> Result<()
     }
     let durability = ctx.config.durability;
     let thread_id = u64::try_from(ctx.thread_id).unwrap_or(u64::MAX);
-    let mut read_buf = AlignedBuf::new(block_size, alignment, alignment)?;
+    let mut read_buf = if spec.read_percent > 0 {
+        Some(AlignedBuf::new(block_size, alignment, alignment)?)
+    } else {
+        None
+    };
     let mut seq = 0u64;
     let mut wrote_any = false;
 
@@ -118,7 +122,12 @@ fn run_io_loop(ctx: &mut WorkerContext<'_>, fd: RawFd, path: &Path) -> Result<()
             }
             wrote_any = true;
         } else {
-            pread_block(fd, read_buf.as_mut_slice(), offset, path)?;
+            let Some(buffer) = read_buf.as_mut() else {
+                return Err(DiskError::InvalidConfig(
+                    "macos read buffer missing for read workload".to_string(),
+                ));
+            };
+            pread_block(fd, buffer.as_mut_slice(), offset, path)?;
         }
         let completed_at = Instant::now();
         let latency_ns = u64::try_from(

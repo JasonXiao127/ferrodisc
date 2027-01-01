@@ -12,7 +12,8 @@ use ferrodisc_core::{
 };
 use ferrodisc_smart::SmartOrchestrator;
 use smart_cli::{
-    find_drive_for_path, format_drive_table, format_smart_text, list_drives_json, smart_json,
+    find_drive_for_path, format_drive_table, format_smart_text, list_drives_json,
+    sanitize_terminal, smart_json,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -175,11 +176,14 @@ fn run_smart_command(drive_id: &str, json: bool, mask_serial: bool, no_smartctl:
     let orchestrator = SmartOrchestrator::system_default();
     let drives = orchestrator.discover_drives();
     let Some(drive) = drives.iter().find(|drive| drive.id == drive_id).cloned() else {
-        eprintln!("error: drive `{drive_id}` not found");
+        eprintln!("error: drive `{}` not found", sanitize_terminal(drive_id));
         if drives.is_empty() {
             eprintln!("note: no physical drives were discovered");
         } else {
-            let available: Vec<&str> = drives.iter().map(|drive| drive.id.as_str()).collect();
+            let available: Vec<String> = drives
+                .iter()
+                .map(|drive| sanitize_terminal(&drive.id))
+                .collect();
             eprintln!("available drive IDs: {}", available.join(", "));
         }
         return EXIT_ERROR;
@@ -191,15 +195,18 @@ fn run_smart_command(drive_id: &str, json: bool, mask_serial: bool, no_smartctl:
     if permission_denied {
         eprintln!(
             "error: permission denied reading S.M.A.R.T. data for {}; try running with elevated privileges",
-            drive.id
+            sanitize_terminal(&drive.id)
         );
     } else if snapshot.source == TelemetrySource::Unavailable {
         match snapshot.degradation {
             Some(reason) => eprintln!(
                 "warning: S.M.A.R.T. data unavailable for {} ({reason:?})",
-                drive.id
+                sanitize_terminal(&drive.id)
             ),
-            None => eprintln!("warning: S.M.A.R.T. data unavailable for {}", drive.id),
+            None => eprintln!(
+                "warning: S.M.A.R.T. data unavailable for {}",
+                sanitize_terminal(&drive.id)
+            ),
         }
     }
 
@@ -495,7 +502,7 @@ fn parse_size(raw: &str) -> Result<u64, String> {
         return Err(format!("size must be a positive finite number: `{raw}`"));
     }
     let scaled = number * multiplier as f64;
-    if !scaled.is_finite() || scaled < 1.0 || scaled > u64::MAX as f64 {
+    if !scaled.is_finite() || scaled < 1.0 || scaled >= u64::MAX as f64 {
         return Err(format!("size is out of range: `{raw}`"));
     }
     let value = scaled.round() as u64;
@@ -527,7 +534,7 @@ fn parse_seconds_to_ms_arg(raw: &str) -> Result<u64, String> {
         ));
     }
     let ms = value * 1_000.0;
-    if !ms.is_finite() || ms > u64::MAX as f64 {
+    if !ms.is_finite() || ms >= u64::MAX as f64 {
         return Err(format!("seconds value is out of range: `{raw}`"));
     }
     Ok(ms.round() as u64)

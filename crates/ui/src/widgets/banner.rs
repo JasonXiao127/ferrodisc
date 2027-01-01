@@ -16,6 +16,7 @@ pub struct BannerOutcome {
     pub any_shown: bool,
     pub relaunch_requested: bool,
     pub elevation_dismissed: bool,
+    pub warning_dismissed: bool,
 }
 
 /// Render all active conditional 36 px banners at the top of `ui`,
@@ -56,24 +57,6 @@ pub fn show_banners(
         }
     }
 
-    if let Some(error) = banners.disk_error.take() {
-        outcome.any_shown = true;
-        let mut dismiss = false;
-        let message = error.to_string();
-        show_text_banner(
-            ui,
-            "banner_disk_error",
-            c,
-            &message,
-            c.status_critical,
-            false,
-            &mut dismiss,
-        );
-        if !dismiss {
-            banners.disk_error = Some(error);
-        }
-    }
-
     if let Some(warning) = banners.warning.take() {
         outcome.any_shown = true;
         let mut dismiss = false;
@@ -86,25 +69,10 @@ pub fn show_banners(
             false,
             &mut dismiss,
         );
-        if !dismiss {
+        if dismiss {
+            outcome.warning_dismissed = true;
+        } else {
             banners.warning = Some(warning);
-        }
-    }
-
-    if let Some(notice) = banners.notice.take() {
-        outcome.any_shown = true;
-        let mut dismiss = false;
-        show_text_banner(
-            ui,
-            "banner_notice",
-            c,
-            &notice,
-            c.text_secondary,
-            false,
-            &mut dismiss,
-        );
-        if !dismiss {
-            banners.notice = Some(notice);
         }
     }
 
@@ -157,7 +125,7 @@ fn show_elevation(
             });
         }
         ElevationBannerKind::LinuxUdev => {
-            const SUDO_COMMAND: &str = "sudo ferrodisc smart";
+            const SUDO_COMMAND: &str = "sudo ferrodisc smart <drive-id>";
             banner_panel(ui, "banner_elevation", c, |ui| {
                 if ui.small_button("Dismiss").clicked() {
                     *dismiss = true;

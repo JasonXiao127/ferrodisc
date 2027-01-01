@@ -173,13 +173,13 @@ pub(crate) fn read_nvme_smart(
 
 fn nvme_controller_path(drive: &PhysicalDrive) -> Option<String> {
     if let Some(controller_path) = drive.controller_path.as_deref() {
-        if controller_path.starts_with("/dev/nvme") {
-            return Some(controller_path.to_string());
+        if controller_path.chars().any(char::is_control) {
+            return None;
         }
-        if let Some(name) = Path::new(controller_path)
-            .file_name()
-            .and_then(|name| name.to_str())
+        let path = Path::new(controller_path);
+        if let Some(name) = path.file_name().and_then(|name| name.to_str())
             && discovery::is_nvme_controller_name(name)
+            && (path.is_relative() || path.parent() == Some(Path::new("/dev")))
         {
             return Some(format!("/dev/{name}"));
         }

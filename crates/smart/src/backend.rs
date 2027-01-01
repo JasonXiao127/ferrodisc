@@ -3,8 +3,10 @@
 use ferrodisc_core::{DegradationReason, PhysicalDrive, SmartReadOptions, SmartSnapshot};
 
 /// Linux `ENODEV`.
+#[cfg(target_os = "linux")]
 const ENODEV: i32 = 19;
 /// Windows `ERROR_DEVICE_NOT_CONNECTED`.
+#[cfg(windows)]
 const ERROR_DEVICE_NOT_CONNECTED: i32 = 1167;
 
 /// Failure reported by a platform S.M.A.R.T. backend.
@@ -51,10 +53,12 @@ impl BackendError {
         if matches!(self, Self::Disconnected { .. }) {
             return true;
         }
-        if matches!(
-            self.os_code(),
-            Some(ENODEV) | Some(ERROR_DEVICE_NOT_CONNECTED)
-        ) {
+        #[cfg(target_os = "linux")]
+        if self.os_code() == Some(ENODEV) {
+            return true;
+        }
+        #[cfg(windows)]
+        if self.os_code() == Some(ERROR_DEVICE_NOT_CONNECTED) {
             return true;
         }
         let message = self.message().to_ascii_lowercase();

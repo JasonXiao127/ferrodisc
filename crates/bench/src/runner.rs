@@ -28,6 +28,7 @@ const PREFILL_SEED: u64 = 0x4649_4C4C_5F50_524E;
 const MIN_BUCKET_NS: u64 = 20_000_000;
 const LIVE_FLUSH_GRACE_NS: u64 = 10_000_000;
 const COMPLETION_FLUSH_THRESHOLD: usize = 256;
+const COMPLETION_FLUSH_INTERVAL: Duration = Duration::from_millis(25);
 const LIVE_RECV_TIMEOUT: Duration = Duration::from_millis(20);
 
 pub struct BenchRunner {
@@ -84,7 +85,14 @@ pub fn run_benchmark(
 fn required_pool_bytes(config: &BenchConfig) -> Result<usize, DiskError> {
     let mut required = 0u64;
     for (idx, phase) in config.phases.iter().enumerate() {
-        let phase_bytes = u64::from(phase.block_size_bytes)
+        let block_bytes = u64::from(phase.block_size_bytes);
+        required = required.max(block_bytes);
+        // The shared pool backs zero-copy writes only; read-only phases still need one block
+        // for direct-I/O validation, but not queue_depth * threads * block bytes.
+        if phase.read_percent >= 100 {
+            continue;
+        }
+        let phase_bytes = block_bytes
             .checked_mul(u64::from(phase.queue_depth))
             .and_then(|value| value.checked_mul(u64::from(phase.threads)))
             .ok_or_else(|| {
@@ -460,6 +468,7 @@ fn flush_barrier(path: &Path) -> Result<(), DiskError> {
 struct ChannelSink {
     tx: mpsc::Sender<Vec<IoCompletion>>,
     pending: Vec<IoCompletion>,
+    last_flush: Instant,
 }
 
 impl ChannelSink {
@@ -467,6 +476,7 @@ impl ChannelSink {
         Self {
             tx,
             pending: Vec::new(),
+            last_flush: Instant::now(),
         }
     }
 }
@@ -474,12 +484,15 @@ impl ChannelSink {
 impl CompletionSink for ChannelSink {
     fn record(&mut self, completion: IoCompletion) {
         self.pending.push(completion);
-        if self.pending.len() >= COMPLETION_FLUSH_THRESHOLD {
+        if self.pending.len() >= COMPLETION_FLUSH_THRESHOLD
+            || self.last_flush.elapsed() >= COMPLETION_FLUSH_INTERVAL
+        {
             self.flush();
         }
     }
 
     fn flush(&mut self) {
+        self.last_flush = Instant::now();
         if self.pending.is_empty() {
             return;
         }

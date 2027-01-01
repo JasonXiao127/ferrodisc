@@ -18,10 +18,16 @@ pub struct NvmeIdentify {
 }
 
 impl NvmeIdentify {
-    /// Apply Identify temperature thresholds to an existing snapshot.
+    /// Apply Identify temperature thresholds to an existing snapshot without clearing
+    /// thresholds already supplied by another source.
     pub fn apply_to_snapshot(&self, snapshot: &mut SmartSnapshot) {
-        snapshot.temp_warn_c = self.warn_temp_c;
-        snapshot.temp_crit_c = self.crit_temp_c;
+        if let Some(warn) = self.warn_temp_c {
+            snapshot.temp_warn_c = Some(warn);
+        }
+        if let Some(crit) = self.crit_temp_c {
+            snapshot.temp_crit_c = Some(crit);
+        }
+        crate::health::sanitize_snapshot_thresholds(snapshot);
     }
 }
 
@@ -352,7 +358,8 @@ fn counter_at(buf: &[u8], offset: usize) -> Option<u64> {
 }
 
 fn kelvin_to_celsius(kelvin: u16) -> Option<f32> {
-    if kelvin == 0 {
+    // Reject unset (0) and implausible sensor readings outside -100..=200 °C.
+    if !(173..=473).contains(&kelvin) {
         None
     } else {
         Some(f32::from(kelvin) - 273.15)
@@ -488,6 +495,31 @@ mod tests {
         };
         assert_eq!(log.total_bytes_read, None);
         assert_eq!(log.total_bytes_written, None);
+    }
+
+    #[test]
+    fn identify_apply_preserves_existing_thresholds_and_rejects_invalid_pairs() {
+        let mut snapshot =
+            crate::blank_snapshot("linux:/dev/nvme0n1", TelemetrySource::DirectIoctl);
+        snapshot.temp_warn_c = Some(60.0);
+        snapshot.temp_crit_c = Some(70.0);
+        let identify = NvmeIdentify {
+            warn_temp_c: None,
+            crit_temp_c: Some(80.0),
+            ..NvmeIdentify::default()
+        };
+        identify.apply_to_snapshot(&mut snapshot);
+        assert_eq!(snapshot.temp_warn_c, Some(60.0));
+        assert_eq!(snapshot.temp_crit_c, Some(80.0));
+
+        let invalid = NvmeIdentify {
+            warn_temp_c: Some(90.0),
+            crit_temp_c: Some(80.0),
+            ..NvmeIdentify::default()
+        };
+        invalid.apply_to_snapshot(&mut snapshot);
+        assert_eq!(snapshot.temp_warn_c, None);
+        assert_eq!(snapshot.temp_crit_c, None);
     }
 
     #[test]

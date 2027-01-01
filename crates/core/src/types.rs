@@ -107,7 +107,7 @@ pub struct SmartSnapshot {
     pub raw_attributes: Vec<RawSmartAttribute>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartReadOptions {
     pub fast_temp_only: bool,
     pub avoid_waking_standby: bool,

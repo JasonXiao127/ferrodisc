@@ -6,10 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MIN_FREE_SPACE_MARGIN_BYTES: u64 = 128 * 1024 * 1024;
-const ORPHAN_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_CREATE_ATTEMPTS: u32 = 32;
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -80,7 +79,7 @@ impl Drop for TempFile {
     }
 }
 
-fn required_space_bytes(size: u64) -> u64 {
+pub fn required_space_bytes(size: u64) -> u64 {
     let margin = (size / 10).max(MIN_FREE_SPACE_MARGIN_BYTES);
     size.saturating_add(margin)
 }
@@ -279,16 +278,21 @@ fn apply_macos_nocache(file: &File, path: &Path) -> Result<(), DiskError> {
     use std::os::fd::AsRawFd;
 
     let fd = file.as_raw_fd();
-    // SAFETY: `fd` is a valid open descriptor and `F_NOCACHE` expects one integer argument.
-    let rc = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) };
-    if rc == -1 {
+    loop {
+        // SAFETY: `fd` is a valid open descriptor and `F_NOCACHE` expects one integer argument.
+        let rc = unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) };
+        if rc != -1 {
+            return Ok(());
+        }
         let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
         return Err(map_std_error(
             err,
             format!("fcntl(F_NOCACHE) {}", path.display()),
         ));
     }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -436,7 +440,7 @@ fn unregister_panic_path(path: &Path) {
 fn parse_orphan_pid(name: &str) -> Option<u32> {
     let rest = name.strip_prefix(".bench_")?.strip_suffix(".tmp")?;
     let (pid, nonce) = rest.split_once('_')?;
-    if nonce.is_empty() {
+    if nonce.len() != 16 || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     pid.parse::<u32>().ok()
@@ -465,7 +469,9 @@ fn process_is_alive(pid: u32) -> bool {
 
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows::Win32::Foundation::{
+            CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE, WIN32_ERROR,
+        };
         use windows::Win32::System::Threading::{
             GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
@@ -480,10 +486,13 @@ fn process_is_alive(pid: u32) -> bool {
                 let _ = unsafe { CloseHandle(handle) };
                 match query {
                     Ok(()) => code == STILL_ACTIVE.0 as u32,
-                    Err(_) => false,
+                    // Conservatively treat an unqueryable PID as alive so its temp file is kept.
+                    Err(_) => true,
                 }
             }
-            Err(_) => false,
+            // ERROR_INVALID_PARAMETER means the PID does not exist; access-denied or other
+            // errors may belong to a live elevated/protected process and must be treated alive.
+            Err(error) => WIN32_ERROR::from_error(&error) != Some(ERROR_INVALID_PARAMETER),
         }
     }
 
@@ -493,11 +502,13 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
-/// Remove orphaned `.bench_<pid>_<nonce>.tmp` files left by dead processes or older than 24 h.
+/// Remove orphaned `.bench_<pid>_<nonce>.tmp` files left by dead processes.
+///
+/// Live processes are never unlinked regardless of file age, so a long-running benchmark's
+/// temp file cannot be removed by a concurrent sweep or by PID reuse assumptions.
 pub fn sweep_orphans(dir: &Path) -> Result<usize, DiskError> {
     let entries = std::fs::read_dir(dir)
         .map_err(|err| map_std_error(err, format!("read_dir {}", dir.display())))?;
-    let now = SystemTime::now();
     let current_pid = std::process::id();
     let mut removed = 0usize;
 
@@ -509,18 +520,11 @@ pub fn sweep_orphans(dir: &Path) -> Result<usize, DiskError> {
         let Some(pid) = parse_orphan_pid(name) else {
             continue;
         };
-        let path = entry.path();
-        let old = entry
-            .metadata()
-            .ok()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > ORPHAN_MAX_AGE);
-
-        if pid == current_pid && !old {
+        if pid == current_pid {
             continue;
         }
-        if (old || !process_is_alive(pid)) && std::fs::remove_file(&path).is_ok() {
+        let path = entry.path();
+        if !process_is_alive(pid) && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -530,6 +534,7 @@ pub fn sweep_orphans(dir: &Path) -> Result<usize, DiskError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn workspace_test_dir(name: &str) -> io::Result<PathBuf> {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/bench-tests");
@@ -598,7 +603,8 @@ mod tests {
     }
 
     #[test]
-    fn sweep_orphans_removes_dead_and_old_files_only() -> Result<(), Box<dyn std::error::Error>> {
+    fn sweep_orphans_removes_dead_files_and_keeps_live_files()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = workspace_test_dir("sweep")?;
         let pid = std::process::id();
         let dead_zero = dir.join(".bench_0_0000000000000001.tmp");
@@ -608,7 +614,8 @@ mod tests {
         ));
         let alive = dir.join(format!(".bench_{pid}_0000000000000003.tmp"));
         let old = dir.join(format!(".bench_{pid}_0000000000000004.tmp"));
-        let malformed = dir.join(".bench_notapid_x.tmp");
+        let malformed_pid = dir.join(".bench_notapid_x.tmp");
+        let malformed_nonce = dir.join(format!(".bench_{pid}_notes.tmp"));
         let unrelated = dir.join("keep.tmp");
 
         for path in [
@@ -616,7 +623,8 @@ mod tests {
             &dead_large,
             &alive,
             &old,
-            &malformed,
+            &malformed_pid,
+            &malformed_nonce,
             &unrelated,
         ] {
             std::fs::write(path, b"data")?;
@@ -630,12 +638,16 @@ mod tests {
         drop(old_file);
 
         let removed = sweep_orphans(&dir)?;
-        assert_eq!(removed, 3);
+        assert_eq!(removed, 2);
         assert!(!dead_zero.exists());
         assert!(!dead_large.exists());
-        assert!(!old.exists());
         assert!(alive.exists());
-        assert!(malformed.exists());
+        assert!(
+            old.exists(),
+            "live process temp files are never unlinked by age"
+        );
+        assert!(malformed_pid.exists());
+        assert!(malformed_nonce.exists());
         assert!(unrelated.exists());
 
         let _ = std::fs::remove_dir_all(&dir);

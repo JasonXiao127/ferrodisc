@@ -115,6 +115,9 @@ fn thermal_poll_loop(
     shared: Arc<SharedThermalState>,
 ) {
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
         let snapshot = orchestrator.read_smart(&drive, POLL_READ_OPTIONS);
         let elapsed_ms = elapsed_ms_since(run_start);
         lock(&shared.samples).push(ThermalSample {
@@ -143,9 +146,19 @@ fn thermal_poll_loop(
         }
 
         let interval = poll_interval(&drive, snapshot.source);
-        match stop_rx.recv_timeout(interval) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
+        let deadline = Instant::now() + interval;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match stop_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
         }
     }
 }

@@ -158,9 +158,9 @@ pub fn format_hours_as_years(hours: u64) -> String {
     format!("{:.1} yrs", hours as f64 / 8_760.0)
 }
 
-/// Required free space backing a benchmark: `test_file_size * 1.1`.
+/// Required free space backing a benchmark: `size + max(size / 10, 128 MiB)`.
 pub fn required_free_bytes(size_bytes: u64) -> u64 {
-    size_bytes.saturating_add(size_bytes / 10)
+    ferrodisc_bench::required_space_bytes(size_bytes)
 }
 
 /// Format a benchmark size compactly (`1_073_741_824` -> `1 GiB`).

@@ -29,6 +29,8 @@ modules:
       - install -Dm644 flatpak/io.github.JasonXiao127.FerroDisc.desktop /app/share/applications/io.github.JasonXiao127.FerroDisc.desktop
       - install -Dm644 flatpak/io.github.JasonXiao127.FerroDisc.metainfo.xml /app/share/metainfo/io.github.JasonXiao127.FerroDisc.metainfo.xml
       - install -Dm644 flatpak/icons/io.github.JasonXiao127.FerroDisc.svg /app/share/icons/hicolor/scalable/apps/io.github.JasonXiao127.FerroDisc.svg
+      - install -Dm644 LICENSE-MIT /app/share/licenses/io.github.JasonXiao127.FerroDisc/LICENSE-MIT
+      - install -Dm644 LICENSE-APACHE /app/share/licenses/io.github.JasonXiao127.FerroDisc/LICENSE-APACHE
     sources:
       - type: dir
         path: ..

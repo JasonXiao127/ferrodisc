@@ -50,8 +50,14 @@ impl SmartBackend for LinuxBackend {
                 Ok(snapshot) => Ok(snapshot),
                 Err(hwmon_error) => {
                     #[cfg(feature = "udisks2")]
-                    if let Some(snapshot) = self.udisks2.read_snapshot(drive) {
-                        return Ok(snapshot);
+                    {
+                        let snapshot = self.udisks2.read_snapshot(drive);
+                        if self.udisks2.take_disconnect() {
+                            return Err(udisks_disconnected());
+                        }
+                        if let Some(snapshot) = snapshot {
+                            return Ok(snapshot);
+                        }
                     }
                     if drive.bus == BusType::Nvme {
                         return ioctl::read_nvme_smart(drive, opts);
@@ -62,7 +68,13 @@ impl SmartBackend for LinuxBackend {
         }
 
         #[cfg(feature = "udisks2")]
-        let udisks_snapshot = self.udisks2.read_snapshot(drive);
+        let udisks_snapshot = {
+            let snapshot = self.udisks2.read_snapshot(drive);
+            if self.udisks2.take_disconnect() {
+                return Err(udisks_disconnected());
+            }
+            snapshot
+        };
 
         let tier2_result = match drive.bus {
             BusType::Nvme => ioctl::read_nvme_smart(drive, opts),
@@ -86,18 +98,40 @@ impl SmartBackend for LinuxBackend {
                 Ok(snapshot)
             }
             Err(tier2_error) => {
+                if tier2_error.is_disconnect() {
+                    return Err(tier2_error);
+                }
                 #[cfg(feature = "udisks2")]
                 if let Some(mut snapshot) = udisks_snapshot {
                     if let Ok(hwmon_snapshot) = &hwmon_result {
                         merge_temperature_fallback(&mut snapshot, hwmon_snapshot);
                     }
+                    apply_degradation(&mut snapshot, &tier2_error);
                     return Ok(snapshot);
                 }
                 match hwmon_result {
-                    Ok(snapshot) => Ok(snapshot),
+                    Ok(mut snapshot) => {
+                        apply_degradation(&mut snapshot, &tier2_error);
+                        Ok(snapshot)
+                    }
                     Err(_) => Err(tier2_error),
                 }
             }
         }
+    }
+}
+
+fn apply_degradation(snapshot: &mut SmartSnapshot, error: &BackendError) {
+    if snapshot.degradation.is_none() {
+        snapshot.degradation = error.degradation_reason();
+    }
+}
+
+#[cfg(feature = "udisks2")]
+fn udisks_disconnected() -> BackendError {
+    BackendError::Disconnected {
+        os_code: None,
+        message: "org.freedesktop.DBus.Error.UnknownObject (UDisks2 object disappeared)"
+            .to_string(),
     }
 }

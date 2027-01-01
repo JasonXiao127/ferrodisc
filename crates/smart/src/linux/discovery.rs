@@ -613,10 +613,31 @@ fn lookup_fs_label(mount_source: &str) -> Option<String> {
                 .file_name()
                 .into_string()
                 .ok()
-                .map(|label| label.replace("\\x20", " "));
+                .map(|label| decode_udev_label(&label));
         }
     }
     None
+}
+
+fn decode_udev_label(label: &str) -> String {
+    let bytes = label.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\\'
+            && index + 3 < bytes.len()
+            && bytes[index + 1] == b'x'
+            && let Ok(hex) = std::str::from_utf8(&bytes[index + 2..index + 4])
+            && let Ok(value) = u8::from_str_radix(hex, 16)
+        {
+            out.push(value);
+            index += 4;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -761,6 +782,14 @@ mod tests {
             None
         );
         assert_eq!(lookup_fs_label(""), None);
+    }
+
+    #[test]
+    fn decodes_full_udev_label_hex_escapes() {
+        assert_eq!(decode_udev_label("My\\x20Disk"), "My Disk");
+        assert_eq!(decode_udev_label("Data\\x2d01"), "Data-01");
+        assert_eq!(decode_udev_label("plain"), "plain");
+        assert_eq!(decode_udev_label("bad\\xZZ"), "bad\\xZZ");
     }
 
     #[test]

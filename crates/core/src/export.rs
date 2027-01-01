@@ -28,7 +28,8 @@ pub struct SmartDelta {
 }
 
 impl SmartDelta {
-    /// Compute deltas (`after - before`) for two snapshots. Missing or reset counters yield `None`.
+    /// Compute deltas (`after - before`) for two snapshots. Missing or reset monotonic
+    /// counters yield `None`; bounded gauges such as wear/spare/warning bits are signed.
     pub fn from_snapshots(before: &SmartSnapshot, after: &SmartSnapshot) -> Self {
         Self {
             temp_celsius: diff_f32(before.temp_celsius, after.temp_celsius),

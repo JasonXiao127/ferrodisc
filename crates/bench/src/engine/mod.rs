@@ -74,7 +74,7 @@ impl WorkerContext<'_> {
     }
 }
 
-/// Platform I/O engine implemented by T1.2 (`linux_uring`, `linux_pread`, `win_iocp`, `macos`).
+/// Platform I/O engine (`linux_uring`/`linux_pread`, `win_iocp`, or `macos`).
 pub trait PhaseEngine: Send + Sync {
     fn engine_name(&self) -> &'static str;
 
@@ -82,7 +82,7 @@ pub trait PhaseEngine: Send + Sync {
     fn run_worker(&self, ctx: &mut WorkerContext<'_>) -> Result<(), DiskError>;
 }
 
-/// T1.1 placeholder engine; T1.2 replaces this dispatch with the OS-specific engines.
+/// Fallback engine for platforms without a native direct-I/O backend.
 #[derive(Debug, Default)]
 pub struct UnsupportedEngine;
 
@@ -93,7 +93,7 @@ impl PhaseEngine for UnsupportedEngine {
         } else if cfg!(target_os = "macos") {
             "macos"
         } else {
-            "linux-pread-fallback"
+            "unsupported"
         }
     }
 

@@ -121,6 +121,15 @@ impl SmartRadix {
 }
 
 /// A discovered physical drive together with its latest telemetry and connection state.
+/// Copy temperature-only fields from `update` into `target` without dropping full telemetry.
+pub(crate) fn merge_smart_temperature_fields(target: &mut SmartSnapshot, update: &SmartSnapshot) {
+    target.sampled_at_epoch_ms = update.sampled_at_epoch_ms;
+    target.temp_celsius = update.temp_celsius;
+    target.temp_warn_c = update.temp_warn_c;
+    target.temp_crit_c = update.temp_crit_c;
+    target.extra_temps_celsius = update.extra_temps_celsius.clone();
+}
+
 #[derive(Debug, Clone)]
 pub struct DriveStatus {
     pub drive: PhysicalDrive,
@@ -321,32 +330,12 @@ impl ElevationBanner {
     }
 }
 
-/// Active banners and dismissible errors.
+/// Active conditional banners.
 #[derive(Debug, Clone, Default)]
 pub struct BannerState {
     pub elevation: Option<ElevationBanner>,
     pub thermal_abort: Option<ThermalAbortNotice>,
-    pub disk_error: Option<DiskError>,
     pub warning: Option<String>,
-    pub notice: Option<String>,
-}
-
-impl BannerState {
-    pub fn has_any(&self) -> bool {
-        self.elevation.is_some()
-            || self.thermal_abort.is_some()
-            || self.disk_error.is_some()
-            || self.warning.is_some()
-            || self.notice.is_some()
-    }
-
-    pub fn active_count(&self) -> usize {
-        usize::from(self.elevation.is_some())
-            + usize::from(self.thermal_abort.is_some())
-            + usize::from(self.disk_error.is_some())
-            + usize::from(self.warning.is_some())
-            + usize::from(self.notice.is_some())
-    }
 }
 
 /// Editable draft for the Custom Preset modal.
@@ -553,10 +542,9 @@ impl AppState {
             .map(|mount| mount.available_bytes)
     }
 
-    /// Required free space: `test_file_size * 1.1`.
+    /// Required free space matching the benchmark preflight (`size + max(size / 10, 128 MiB)`).
     pub fn required_free_bytes(&self) -> u64 {
-        let size = self.controls.size_bytes;
-        size.saturating_add(size / 10)
+        ferrodisc_bench::required_space_bytes(self.controls.size_bytes)
     }
 
     /// True when the selected target mount has at least `size * 1.1` bytes free.
@@ -669,13 +657,7 @@ impl AppState {
             return false;
         };
         match status.smart.as_mut() {
-            Some(existing) => {
-                existing.sampled_at_epoch_ms = snapshot.sampled_at_epoch_ms;
-                existing.temp_celsius = snapshot.temp_celsius;
-                existing.temp_warn_c = snapshot.temp_warn_c;
-                existing.temp_crit_c = snapshot.temp_crit_c;
-                existing.extra_temps_celsius = snapshot.extra_temps_celsius;
-            }
+            Some(existing) => merge_smart_temperature_fields(existing, &snapshot),
             None => status.smart = Some(snapshot),
         }
         true
@@ -730,14 +712,9 @@ impl AppState {
                 };
                 self.ticks.push(tick.clone());
             }
-            BenchEvent::PhaseCompleted { phase_idx, .. } => {
-                self.activity = BenchActivity::Running {
-                    phase_idx: *phase_idx,
-                    pass_idx: 0,
-                    is_warmup: false,
-                    elapsed_ms: current_elapsed_ms(&self.activity),
-                };
-            }
+            // The runner emits `Flushing` immediately before `PhaseCompleted`; keep that
+            // status visible until the next `PhaseStarted`/`BenchFinished` arrives.
+            BenchEvent::PhaseCompleted { .. } => {}
         }
     }
 
@@ -760,7 +737,6 @@ impl AppState {
         self.activity = BenchActivity::Completed;
         self.bench_report = Some(report);
         self.bench_error = None;
-        self.banners.disk_error = None;
     }
 }
 

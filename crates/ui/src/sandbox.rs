@@ -1,9 +1,18 @@
 //! Linux sandbox detection helpers.
 
+use std::sync::OnceLock;
+
+static FLATPAK_DETECTED: OnceLock<bool> = OnceLock::new();
+
 /// True when running inside a Flatpak sandbox on Linux.
 ///
 /// Non-Linux targets always return `false`, leaving their behavior untouched.
+/// Detection is cached once so UI frames never perform filesystem I/O.
 pub fn is_flatpak() -> bool {
+    *FLATPAK_DETECTED.get_or_init(detect_flatpak)
+}
+
+fn detect_flatpak() -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }

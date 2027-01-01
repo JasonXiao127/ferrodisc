@@ -49,40 +49,45 @@ impl PhaseEngine for WinIocpEngine {
     }
 
     fn run_worker(&self, ctx: &mut WorkerContext<'_>) -> Result<(), DiskError> {
-        let mut worker = IocpWorker::new(ctx)?;
-        let mut op_index: u64 = 0;
+        let result = run_iocp_worker(ctx);
+        ctx.sink.flush();
+        result
+    }
+}
 
-        loop {
-            if ctx.is_cancelled() || ctx.is_past_deadline() {
-                break;
-            }
+fn run_iocp_worker(ctx: &mut WorkerContext<'_>) -> Result<(), DiskError> {
+    let mut worker = IocpWorker::new(ctx)?;
+    let mut op_index: u64 = 0;
 
-            while worker.in_flight < worker.queue_depth {
-                if ctx.is_cancelled() || ctx.is_past_deadline() {
-                    break;
-                }
-                let is_write = should_write(ctx.spec.read_percent, op_index);
-                match worker.try_submit(ctx, is_write)? {
-                    SubmitOutcome::Submitted => {
-                        op_index = op_index.wrapping_add(1);
-                    }
-                    SubmitOutcome::NoPoolBlock | SubmitOutcome::QueueFull => break,
-                }
-            }
-
-            if ctx.is_cancelled() || ctx.is_past_deadline() {
-                break;
-            }
-
-            let poll = raw_poll(worker.port.raw(), POLL_TIMEOUT_MS);
-            worker.process_poll(poll, Some(&mut *ctx.sink), false)?;
+    loop {
+        if ctx.is_cancelled() || ctx.is_past_deadline() {
+            break;
         }
 
-        let cancel_mode = ctx.is_cancelled();
-        worker.drain_outstanding(ctx, cancel_mode)?;
-        ctx.sink.flush();
-        Ok(())
+        while worker.in_flight < worker.queue_depth {
+            if ctx.is_cancelled() || ctx.is_past_deadline() {
+                break;
+            }
+            let is_write = should_write(ctx.spec.read_percent, op_index);
+            match worker.try_submit(ctx, is_write)? {
+                SubmitOutcome::Submitted => {
+                    op_index = op_index.wrapping_add(1);
+                }
+                SubmitOutcome::NoPoolBlock | SubmitOutcome::QueueFull => break,
+            }
+        }
+
+        if ctx.is_cancelled() || ctx.is_past_deadline() {
+            break;
+        }
+
+        let poll = raw_poll(worker.port.raw(), POLL_TIMEOUT_MS);
+        worker.process_poll(poll, Some(&mut *ctx.sink), false)?;
     }
+
+    let cancel_mode = ctx.is_cancelled();
+    worker.drain_outstanding(ctx, cancel_mode)?;
+    Ok(())
 }
 
 fn should_write(read_percent: u8, op_index: u64) -> bool {
@@ -98,7 +103,7 @@ fn should_write(read_percent: u8, op_index: u64) -> bool {
 #[repr(C)]
 pub(crate) struct OverlappedSlot {
     overlapped: OVERLAPPED,
-    read_buf: AlignedBuf,
+    read_buf: Option<AlignedBuf>,
     in_flight: bool,
     is_write: bool,
     submitted_at: Instant,
@@ -262,8 +267,13 @@ impl IocpWorker {
                 "failed to reserve {queue_depth} IOCP overlapped slots"
             ))
         })?;
+        let needs_read_buffers = ctx.spec.read_percent > 0;
         for _ in 0..queue_depth {
-            let read_buf = AlignedBuf::new(block_size, alignment, alignment)?;
+            let read_buf = if needs_read_buffers {
+                Some(AlignedBuf::new(block_size, alignment, alignment)?)
+            } else {
+                None
+            };
             slots.push(PinnedSlot::from_slot(OverlappedSlot {
                 overlapped: OVERLAPPED::default(),
                 read_buf,
@@ -412,9 +422,21 @@ impl IocpWorker {
                 }
             }
             (false, None) => {
+                if self.slots[slot_idx].as_mut().read_buf.is_none() {
+                    return Err(DiskError::InvalidConfig(
+                        "IOCP read staging buffer missing for read workload".to_string(),
+                    ));
+                }
                 let slot = self.slots[slot_idx].as_mut();
                 let overlapped_ptr = core::ptr::from_mut(&mut slot.overlapped);
-                let read_slice = slot.read_buf.as_mut_slice();
+                let read_slice = match slot.read_buf.as_mut() {
+                    Some(buffer) => buffer.as_mut_slice(),
+                    None => {
+                        return Err(DiskError::InvalidConfig(
+                            "IOCP read staging buffer missing for read workload".to_string(),
+                        ));
+                    }
+                };
                 // SAFETY: `handle` is a valid overlapped handle associated with our port;
                 // `read_slice` is aligned, has length `block_size`, and stays alive in the
                 // pinned slot until the completion is drained; `overlapped_ptr` points to the

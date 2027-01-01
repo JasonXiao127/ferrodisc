@@ -18,6 +18,7 @@ use crate::widgets::{
     icons::Icon,
     segmented, smart_help,
     telemetry_plots::{self, HUD_HEIGHT_PX, PLOT_GAP_PX, PLOT_MIN_HEIGHT, TelemetryPlotData},
+    with_alpha,
 };
 use crate::worker::{
     AppEvent, BenchFactory, ExportKind, SHUTDOWN_DRAIN_TIMEOUT, UiCommand, Worker,
@@ -31,8 +32,8 @@ use ferrodisc_core::{
     AccessPattern, BenchBackend, BenchConfig, BenchPhaseSpec, BenchPreset, BenchTick, BusType,
     DegradationReason, DiskError, FillMode, HealthStatus as CoreHealthStatus, LatencyStats,
     MountTarget, PhaseSummary, PhysicalDrive, RawSmartAttribute, SmartProvider, SmartSnapshot,
-    TelemetrySource, export_report_json, fmt_bytes_binary, fmt_duration_hms, mask_serial,
-    masked_report, resolve_temp_thresholds, sanitize_f64, validate_config,
+    TelemetrySource, fmt_bytes_binary, fmt_duration_hms, mask_serial, masked_report,
+    resolve_temp_thresholds, sanitize_f64, validate_config,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -41,6 +42,7 @@ use std::time::{Duration, Instant};
 
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 const CLOSE_REPAINT: Duration = Duration::from_millis(50);
+const NOTICE_DURATION: Duration = Duration::from_millis(2_500);
 
 const TELEMETRY_TITLE_HEIGHT_PX: f32 = 18.0;
 const TELEMETRY_FRAME_CHROME_PX: f32 = 8.0;
@@ -69,6 +71,11 @@ pub struct App {
     close_sent: bool,
     events_frozen: bool,
     elevation_dismissed: HashMap<String, ElevationBannerKind>,
+    is_flatpak: bool,
+    home_dir: Option<PathBuf>,
+    remote_warning_path: Option<PathBuf>,
+    remote_warning_dismissed: Option<PathBuf>,
+    notice_since: Option<Instant>,
 }
 
 impl std::fmt::Debug for App {
@@ -80,6 +87,7 @@ impl std::fmt::Debug for App {
             .field("close_sent", &self.close_sent)
             .field("events_frozen", &self.events_frozen)
             .field("elevation_dismissed", &self.elevation_dismissed)
+            .field("is_flatpak", &self.is_flatpak)
             .finish_non_exhaustive()
     }
 }
@@ -106,6 +114,11 @@ impl App {
             close_sent: false,
             events_frozen: false,
             elevation_dismissed: HashMap::new(),
+            is_flatpak: crate::sandbox::is_flatpak(),
+            home_dir: std::env::var_os("HOME").map(PathBuf::from),
+            remote_warning_path: None,
+            remote_warning_dismissed: None,
+            notice_since: None,
         }
     }
 
@@ -137,6 +150,9 @@ impl App {
         self.pending_close_since = None;
         self.close_sent = false;
         self.elevation_dismissed.clear();
+        self.remote_warning_path = None;
+        self.remote_warning_dismissed = None;
+        self.notice_since = None;
     }
 
     /// Enable/disable ignoring worker events (snapshot tests freeze this).
@@ -168,6 +184,38 @@ impl App {
         self.state.controls.build_config()
     }
 
+    fn set_notice(&mut self, text: impl Into<String>) {
+        self.state.last_notice = Some(text.into());
+        self.notice_since = Some(Instant::now());
+    }
+
+    fn expire_notice(&mut self, ctx: &egui::Context) {
+        let Some(since) = self.notice_since else {
+            return;
+        };
+        let elapsed = since.elapsed();
+        if elapsed >= NOTICE_DURATION {
+            self.state.last_notice = None;
+            self.notice_since = None;
+        } else {
+            ctx.request_repaint_after(NOTICE_DURATION - elapsed);
+        }
+    }
+
+    /// True when a Flatpak root mount will be redirected to `$HOME` (skipping root-space gates).
+    fn flatpak_target_redirects(&self) -> bool {
+        if !self.is_flatpak {
+            return false;
+        }
+        let Some(status) = self.state.selected_drive_status() else {
+            return false;
+        };
+        let Some(mount) = resolve_target_mount(status, &self.state.controls.target_dir) else {
+            return false;
+        };
+        benchmark_target_path(&mount.path, true, self.home_dir.as_deref()) != mount.path
+    }
+
     fn apply_preset_selection(&mut self, selected: BenchPreset) {
         if selected == self.state.controls.preset {
             return;
@@ -189,8 +237,9 @@ impl App {
     }
 
     fn start_benchmark_config(&mut self, config: BenchConfig) {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        self.start_benchmark_config_with_env(config, crate::sandbox::is_flatpak(), home.as_deref());
+        let flatpak = self.is_flatpak;
+        let home = self.home_dir.clone();
+        self.start_benchmark_config_with_env(config, flatpak, home.as_deref());
     }
 
     fn start_benchmark_config_with_env(
@@ -207,6 +256,13 @@ impl App {
                 Some(DiskError::InvalidConfig("no drive selected".to_string()));
             return;
         };
+        if status.offline {
+            self.state.bench_error = Some(DiskError::DeviceDisconnected(format!(
+                "{} is offline; refresh before benchmarking",
+                status.drive.model
+            )));
+            return;
+        }
         let Some(target_mount) = resolve_target_mount(&status, &self.state.controls.target_dir)
         else {
             self.state.bench_error = Some(DiskError::InvalidConfig(format!(
@@ -241,7 +297,6 @@ impl App {
         self.state.thermal_samples.clear();
         self.state.bench_error = None;
         self.state.stopping = false;
-        self.state.banners.disk_error = None;
         self.state.banners.thermal_abort = None;
         self.state.selected_phase_row = None;
         self.state.activity = BenchActivity::Allocating {
@@ -330,7 +385,7 @@ impl App {
                     status.smart.as_ref(),
                     self.state.settings.allow_smartctl_fallback,
                     cfg!(windows),
-                    crate::sandbox::is_flatpak(),
+                    self.is_flatpak,
                 ),
             )
         });
@@ -389,7 +444,7 @@ impl App {
 
     fn copy_summary(&mut self, ctx: &egui::Context) {
         let Some(report) = self.state.bench_report.as_ref() else {
-            self.state.last_notice = Some("No benchmark report to copy".to_string());
+            self.set_notice("No benchmark report to copy");
             return;
         };
         let report = if self.state.controls.mask_serial {
@@ -398,12 +453,12 @@ impl App {
             report.clone()
         };
         ctx.copy_text(ferrodisc_core::format_summary_text(&report));
-        self.state.last_notice = Some("Summary copied".to_string());
+        self.set_notice("Summary copied");
     }
 
     fn export_json(&mut self) {
         let Some(report) = self.state.bench_report.as_ref() else {
-            self.state.last_notice = Some("No benchmark report to export".to_string());
+            self.set_notice("No benchmark report to export");
             return;
         };
         let report = if self.state.controls.mask_serial {
@@ -417,11 +472,6 @@ impl App {
             self.state.controls.target_dir.clone()
         };
         let path = dir.join("ferrodisc-report.json");
-        let json_ok = !export_report_json(&report).is_empty();
-        if !json_ok {
-            self.state.last_notice = Some("Failed to serialize report".to_string());
-            return;
-        }
         let _ = self.worker.send(UiCommand::ExportReport {
             report: Box::new(report),
             path,
@@ -488,7 +538,7 @@ impl App {
                         elapsed_ms: abort.elapsed_ms,
                     });
                 }
-                self.state.last_notice = Some(reason);
+                self.set_notice(reason);
             }
             AppEvent::BenchFailed(error) => {
                 self.state.activity = BenchActivity::Idle;
@@ -520,10 +570,10 @@ impl App {
                 match result {
                     Ok(path) => {
                         self.state.settings_path = Some(path);
-                        self.state.last_notice = Some("Settings saved".to_string());
+                        self.set_notice("Settings saved");
                     }
                     Err(error) => {
-                        self.state.last_notice = Some(error);
+                        self.set_notice(error);
                     }
                 }
                 self.sync_polling();
@@ -531,16 +581,24 @@ impl App {
             }
             AppEvent::ExportFinished { path, result } => match result {
                 Ok(()) => {
-                    self.state.last_notice = Some(format!("Exported {}", path.display()));
+                    self.set_notice(format!("Exported {}", path.display()));
                 }
                 Err(error) => {
-                    self.state.last_notice = Some(error);
+                    self.set_notice(error);
                 }
             },
         }
     }
 
     fn process_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.state.modal.is_open() {
+            let escape =
+                ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            if escape {
+                self.state.modal = ModalState::None;
+            }
+            return;
+        }
         let ctrl = egui::Modifiers::CTRL;
         let ctrl_shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
         let copy = ctx.input_mut(|input| input.consume_key(ctrl_shift, egui::Key::C));
@@ -549,12 +607,7 @@ impl App {
         let refresh = ctx.input_mut(|input| input.consume_key(ctrl, egui::Key::R));
         let tab1 = ctx.input_mut(|input| input.consume_key(ctrl, egui::Key::Num1));
         let tab2 = ctx.input_mut(|input| input.consume_key(ctrl, egui::Key::Num2));
-        let escape =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 
-        if escape && self.state.modal.is_open() {
-            self.state.modal = ModalState::None;
-        }
         if tab1 {
             self.set_active_tab(Tab::Benchmark);
         }
@@ -590,7 +643,7 @@ impl App {
                 self.worker.cancel_bench();
                 let _ = self.worker.send(UiCommand::CancelBench);
             } else if self.pending_close_since.is_none() {
-                self.worker.shutdown_with_timeout(SHUTDOWN_DRAIN_TIMEOUT);
+                self.worker.request_shutdown(SHUTDOWN_DRAIN_TIMEOUT);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 self.close_sent = true;
             }
@@ -600,7 +653,7 @@ impl App {
         {
             let worker_done = !self.state.is_bench_active();
             if worker_done || since.elapsed() >= CLOSE_GRACE {
-                self.worker.shutdown_with_timeout(SHUTDOWN_DRAIN_TIMEOUT);
+                self.worker.request_shutdown(SHUTDOWN_DRAIN_TIMEOUT);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 self.close_sent = true;
             } else {
@@ -729,9 +782,11 @@ impl App {
         let selected = self.state.selected_drive_status().cloned();
         let mask_serial_enabled = self.state.controls.mask_serial;
         let mount_info = selected.as_ref().and_then(|status| {
-            status
-                .mount_for_path(&self.state.controls.target_dir)
-                .map(|mount| (mount.available_bytes, mount.total_bytes))
+            let mount = resolve_target_mount(status, &self.state.controls.target_dir)?;
+            let effective =
+                benchmark_target_path(&mount.path, self.is_flatpak, self.home_dir.as_deref());
+            let display = status.mount_for_path(&effective).unwrap_or(&mount);
+            Some((display.available_bytes, display.total_bytes))
         });
         Frame::new()
             .inner_margin(Margin::symmetric(12, 8))
@@ -897,9 +952,17 @@ impl App {
     }
 
     fn draw_banners(&mut self, ui: &mut Ui, c: &ThemeColors) {
-        if self.state.banners.warning.is_none()
-            && !self.state.controls.target_dir.as_os_str().is_empty()
-            && crate::widgets::banner::path_is_remote(&self.state.controls.target_dir)
+        let target = self.state.controls.target_dir.clone();
+        let target_changed = self.remote_warning_path.as_ref() != Some(&target);
+        if target_changed {
+            self.remote_warning_path = Some(target.clone());
+            self.state.banners.warning = None;
+        }
+        let is_remote =
+            !target.as_os_str().is_empty() && crate::widgets::banner::path_is_remote(&target);
+        if is_remote
+            && self.state.banners.warning.is_none()
+            && self.remote_warning_dismissed.as_ref() != Some(&target)
         {
             self.state.banners.warning =
                 Some(crate::widgets::banner::remote_drive_warning().to_string());
@@ -917,6 +980,9 @@ impl App {
             && let Some(drive_id) = self.state.selected_drive.clone()
         {
             self.elevation_dismissed.insert(drive_id, kind);
+        }
+        if outcome.warning_dismissed && is_remote {
+            self.remote_warning_dismissed = Some(target);
         }
         if outcome.relaunch_requested {
             self.begin_relaunch_close(ui.ctx());
@@ -952,7 +1018,8 @@ impl App {
             .state
             .selected_drive_status()
             .is_some_and(|status| !status.offline && status.primary_mount_path().is_some());
-        let sufficient_space = self.state.has_sufficient_space();
+        let redirects_target = self.flatpak_target_redirects();
+        let sufficient_space = redirects_target || self.state.has_sufficient_space();
         let run_enabled = active || (has_mount && sufficient_space);
         let compact_by_window = ui.ctx().content_rect().width() < COMPACT_OPTIONS_BREAKPOINT_PX;
         Frame::new()
@@ -1376,7 +1443,21 @@ impl App {
     fn apply_row_action(&mut self, action: RowAction, row: &ResultRow, ctx: &egui::Context) {
         match action {
             RowAction::RunRow => {
-                let mut config = self.current_config();
+                let report_config = self
+                    .state
+                    .bench_report
+                    .as_ref()
+                    .map(|report| report.config.clone());
+                let mut config = match report_config {
+                    Some(mut config) => {
+                        config.target_dir = self.state.controls.target_dir.clone();
+                        config.test_file_size_bytes = self.state.controls.size_bytes;
+                        config.fill_mode = self.state.controls.fill_mode;
+                        config.thermal_abort_c = self.state.controls.thermal_abort_c;
+                        config
+                    }
+                    None => self.current_config(),
+                };
                 config
                     .phases
                     .retain(|phase| phase.short_label() == row.profile);
@@ -1388,17 +1469,17 @@ impl App {
                     row.profile, row.read.text, row.read.unit, row.write.text, row.write.unit
                 );
                 ctx.copy_text(text);
-                self.state.last_notice = Some("Row metrics copied".to_string());
+                self.set_notice("Row metrics copied");
             }
             RowAction::PinBaseline => {
                 if let Some(report) = self.state.bench_report.clone() {
                     self.state.baseline_report = Some(report);
-                    self.state.last_notice = Some("Baseline pinned".to_string());
+                    self.set_notice("Baseline pinned");
                 }
             }
             RowAction::ClearBaseline => {
                 self.state.baseline_report = None;
-                self.state.last_notice = Some("Baseline cleared".to_string());
+                self.set_notice("Baseline cleared");
             }
         }
     }
@@ -1686,7 +1767,6 @@ impl App {
             });
         if dismissed {
             self.state.bench_error = None;
-            self.state.banners.disk_error = None;
         }
     }
 
@@ -1909,86 +1989,109 @@ impl App {
             .corner_radius(theme::CORNER_CARD)
             .inner_margin(Margin::symmetric(12, 4))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::CARD_GAP;
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut self.state.smart_search)
-                            .hint_text("Filter attributes...")
-                            .desired_width(220.0),
-                    );
-                    name_widget(&search, egui::Role::TextInput, "Filter attributes");
-                    let mut filter = self.state.smart_filter;
-                    let filter_options = [
-                        (SmartFilter::All.label(), SmartFilter::All),
-                        (SmartFilter::IssuesOnly.label(), SmartFilter::IssuesOnly),
-                        (SmartFilter::PreFail.label(), SmartFilter::PreFail),
-                    ];
-                    if segmented::segmented(
-                        ui,
-                        "smart_filter",
-                        &filter_options,
-                        &mut filter,
-                        "Attribute filter",
-                        c,
-                    ) {
-                        self.state.smart_filter = filter;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = theme::CARD_GAP;
-                        let refresh_button = widgets::icon_text_button(
-                            ui,
-                            Icon::Refresh,
-                            "Refresh",
-                            true,
-                            c.accent_read,
-                            c,
-                        );
-                        if widgets::activated(ui, &refresh_button) {
-                            self.refresh_selected_smart();
-                        }
-                        let copy_button = widgets::icon_text_button(
-                            ui,
-                            Icon::Copy,
-                            "Copy Diagnostics",
-                            true,
-                            c.text_secondary,
-                            c,
-                        );
-                        if widgets::activated(ui, &copy_button) {
-                            let diagnostics = smart_diagnostics_text(snapshot);
-                            ui.ctx().copy_text(diagnostics);
-                            self.state.last_notice = Some("Diagnostics copied".to_string());
-                        }
-                        let mut radix = self.state.smart_radix;
-                        let radix_options = [
-                            (SmartRadix::Hex.label(), SmartRadix::Hex),
-                            (SmartRadix::Dec.label(), SmartRadix::Dec),
-                        ];
-                        if segmented::segmented(
-                            ui,
-                            "smart_radix",
-                            &radix_options,
-                            &mut radix,
-                            "Raw value radix",
-                            c,
-                        ) {
-                            self.state.smart_radix = radix;
-                        }
-                        Frame::new()
-                            .fill(c.inset_track)
-                            .corner_radius(theme::CORNER_PILL)
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(provenance)
-                                        .size(10.5)
-                                        .monospace()
-                                        .color(c.text_secondary),
-                                );
-                            });
+                let compact = ui.ctx().content_rect().width() < COMPACT_OPTIONS_BREAKPOINT_PX;
+                if compact {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::CARD_GAP;
+                            self.draw_smart_search_and_filter(ui, c);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            self.draw_smart_filter_actions(ui, c, snapshot, &provenance);
+                        });
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = theme::CARD_GAP;
+                        self.draw_smart_search_and_filter(ui, c);
+                        self.draw_smart_filter_actions(ui, c, snapshot, &provenance);
+                    });
+                }
             });
+    }
+
+    fn draw_smart_search_and_filter(&mut self, ui: &mut Ui, c: &ThemeColors) {
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut self.state.smart_search)
+                .hint_text("Filter attributes...")
+                .desired_width(220.0),
+        );
+        name_widget(&search, egui::Role::TextInput, "Filter attributes");
+        let mut filter = self.state.smart_filter;
+        let filter_options = [
+            (SmartFilter::All.label(), SmartFilter::All),
+            (SmartFilter::IssuesOnly.label(), SmartFilter::IssuesOnly),
+            (SmartFilter::PreFail.label(), SmartFilter::PreFail),
+        ];
+        if segmented::segmented(
+            ui,
+            "smart_filter",
+            &filter_options,
+            &mut filter,
+            "Attribute filter",
+            c,
+        ) {
+            self.state.smart_filter = filter;
+        }
+    }
+
+    fn draw_smart_filter_actions(
+        &mut self,
+        ui: &mut Ui,
+        c: &ThemeColors,
+        snapshot: &SmartSnapshot,
+        provenance: &str,
+    ) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = theme::CARD_GAP;
+            let refresh_button =
+                widgets::icon_text_button(ui, Icon::Refresh, "Refresh", true, c.accent_read, c);
+            if widgets::activated(ui, &refresh_button) {
+                self.refresh_selected_smart();
+            }
+            let copy_button = widgets::icon_text_button(
+                ui,
+                Icon::Copy,
+                "Copy Diagnostics",
+                true,
+                c.text_secondary,
+                c,
+            );
+            if widgets::activated(ui, &copy_button) {
+                let diagnostics = smart_diagnostics_text(snapshot);
+                ui.ctx().copy_text(diagnostics);
+                self.set_notice("Diagnostics copied");
+            }
+            let mut radix = self.state.smart_radix;
+            let radix_options = [
+                (SmartRadix::Hex.label(), SmartRadix::Hex),
+                (SmartRadix::Dec.label(), SmartRadix::Dec),
+            ];
+            if segmented::segmented(
+                ui,
+                "smart_radix",
+                &radix_options,
+                &mut radix,
+                "Raw value radix",
+                c,
+            ) {
+                self.state.smart_radix = radix;
+            }
+            Frame::new()
+                .fill(c.inset_track)
+                .corner_radius(theme::CORNER_PILL)
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(provenance)
+                            .size(10.5)
+                            .monospace()
+                            .color(c.text_secondary),
+                    );
+                });
+        });
     }
 
     fn draw_smart_table(&mut self, ui: &mut Ui, c: &ThemeColors, snapshot: &SmartSnapshot) {
@@ -2547,6 +2650,7 @@ impl eframe::App for App {
         self.handle_close(ui.ctx());
         self.drain_events();
         self.process_shortcuts(ui.ctx());
+        self.expire_notice(ui.ctx());
 
         let c = theme::colors(self.state.theme);
         egui::Panel::left("drive_rail")
@@ -4029,14 +4133,11 @@ fn benchmark_results_max_height(available_height: f32) -> f32 {
     fit.clamp(RESULTS_MIN_HEIGHT_PX, upper)
 }
 
-fn with_alpha(color: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mock::{Mock, MockBench};
+    use ferrodisc_core::export_report_json;
 
     #[test]
     fn format_metric_handles_units_and_non_finite_values() {
@@ -4133,6 +4234,68 @@ mod tests {
             harness.state().state().modal,
             ModalState::Settings { .. }
         ));
+    }
+
+    #[test]
+    fn offline_drive_cannot_start_benchmark_from_shortcuts_or_rows() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(theme::WINDOW_WIDTH, theme::WINDOW_HEIGHT))
+            .build_eframe(|cc| App::mock(cc, MockScenario::IdleDark));
+        harness.run();
+        let app = harness.state_mut();
+        let selected_id = match app.state().selected_drive.clone() {
+            Some(id) => id,
+            None => panic!("selected drive missing"),
+        };
+        if let Some(status) = app
+            .state_mut()
+            .drives
+            .iter_mut()
+            .find(|status| status.drive.id == selected_id)
+        {
+            status.offline = true;
+        }
+        let config = app.current_config();
+        app.start_benchmark_config_with_env(config, false, None);
+        assert!(!app.state().is_bench_active());
+        assert!(matches!(
+            app.state().bench_error,
+            Some(DiskError::DeviceDisconnected(_))
+        ));
+    }
+
+    #[test]
+    fn smart_filter_bar_wraps_within_min_viewport() {
+        use egui_kittest::kittest::Queryable;
+        let size = egui::vec2(theme::MIN_WINDOW_WIDTH, theme::MIN_WINDOW_HEIGHT);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(size)
+            .build_eframe(|cc| App::mock(cc, MockScenario::SmartCaution));
+        harness.run();
+        let viewport = Rect::from_min_size(Pos2::ZERO, size);
+        let labels = [
+            (egui::Role::TextInput, "Filter attributes"),
+            (egui::Role::RadioButton, "Attribute filter: All"),
+            (egui::Role::Button, "Refresh"),
+            (egui::Role::Button, "Copy Diagnostics"),
+            (egui::Role::RadioButton, "Raw value radix: Hex"),
+            (egui::Role::RadioButton, "Raw value radix: Dec"),
+        ];
+        for (role, label) in labels {
+            let node = harness.get_by_role_and_label(role, label);
+            let rect = node.rect();
+            assert!(
+                rect.min.x >= viewport.min.x - 1.0
+                    && rect.max.x <= viewport.max.x + 1.0
+                    && rect.min.y >= viewport.min.y - 1.0
+                    && rect.max.y <= viewport.max.y + 1.0,
+                "{label} outside viewport at min size: {rect:?}"
+            );
+            assert!(
+                rect.width() > 0.0 && rect.height() > 0.0,
+                "{label} collapsed"
+            );
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use crate::ata_parse::{
     ata_attribute_name, derive_temps_from_attributes, wear_percent_from_attributes,
 };
-use crate::health::{evaluate_attribute_status, evaluate_health};
+use crate::health::{evaluate_attribute_status, evaluate_health, sanitize_snapshot_thresholds};
 use crate::nvme_parse::{NvmeLog, data_units_to_bytes};
 use ferrodisc_core::{
     HealthStatus, PhysicalDrive, RawSmartAttribute, SmartReadOptions, SmartSnapshot,
@@ -80,9 +80,15 @@ pub fn find_smartctl() -> Option<PathBuf> {
     None
 }
 
+fn fallback_allowed(drive: &PhysicalDrive, opts: SmartReadOptions) -> bool {
+    opts.allow_smartctl_fallback
+        && !opts.fast_temp_only
+        && !(opts.avoid_waking_standby && drive.is_rotational == Some(true))
+}
+
 /// Read SMART data through smartctl when fallback is allowed.
 pub fn read_via_smartctl(drive: &PhysicalDrive, opts: SmartReadOptions) -> Option<SmartSnapshot> {
-    if !opts.allow_smartctl_fallback || opts.fast_temp_only || opts.avoid_waking_standby {
+    if !fallback_allowed(drive, opts) {
         return None;
     }
     let executable = find_smartctl()?;
@@ -270,6 +276,7 @@ fn parse_nvme_json(root: &Value, drive_id: &str) -> Option<SmartSnapshot> {
     snapshot.temp_crit_c = get_f64(log, "critical_temp_threshold")
         .or_else(|| root.pointer("/temperature/critical").and_then(value_f64))
         .and_then(finite_f32);
+    sanitize_snapshot_thresholds(&mut snapshot);
     Some(snapshot)
 }
 
@@ -336,6 +343,7 @@ fn parse_ata_json(root: &Value, drive_id: &str) -> Option<SmartSnapshot> {
         .pointer("/temperature/critical")
         .and_then(value_f64)
         .and_then(finite_f32);
+    sanitize_snapshot_thresholds(&mut snapshot);
     snapshot.power_on_hours = root
         .pointer("/power_on_time/hours")
         .and_then(value_u64)
@@ -489,17 +497,16 @@ mod tests {
         );
         let mut rotational = drive.clone();
         rotational.is_rotational = Some(true);
-        assert!(
-            read_via_smartctl(
-                &rotational,
-                SmartReadOptions {
-                    avoid_waking_standby: true,
-                    allow_smartctl_fallback: true,
-                    ..SmartReadOptions::default()
-                }
-            )
-            .is_none()
-        );
+        let avoid_opts = SmartReadOptions {
+            avoid_waking_standby: true,
+            allow_smartctl_fallback: true,
+            ..SmartReadOptions::default()
+        };
+        assert!(!fallback_allowed(&rotational, avoid_opts));
+        assert!(fallback_allowed(&drive, avoid_opts));
+        let mut ssd = drive.clone();
+        ssd.is_rotational = Some(false);
+        assert!(fallback_allowed(&ssd, avoid_opts));
     }
 
     #[test]

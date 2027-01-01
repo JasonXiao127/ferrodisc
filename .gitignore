@@ -6,6 +6,12 @@
 .opencode/audit/
 .bench_*.tmp
 .settings*.tmp
+.settings.tmp.*
 settings.json
 .DS_Store
 Thumbs.db
+.settings.probe*
+build-dir/
+.flatpak-builder/
+flatpak-repo/
+dist/

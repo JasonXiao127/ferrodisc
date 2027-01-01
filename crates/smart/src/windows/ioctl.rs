@@ -2,7 +2,9 @@
 
 use crate::ata_parse::{apply_ata_thresholds, parse_ata_smart_0xd0};
 use crate::backend::BackendError;
-use crate::health::{evaluate_health, merge_temperature_fallback};
+use crate::health::{
+    evaluate_health, merge_temperature_fallback, sanitize_snapshot_thresholds, sanitized_thresholds,
+};
 use crate::nvme_parse::{NvmeLog, parse_nvme_log};
 use ferrodisc_core::{BusType, PhysicalDrive, SmartReadOptions, SmartSnapshot, TelemetrySource};
 use windows::Win32::Foundation::{
@@ -221,7 +223,7 @@ fn win32_error_code(error: &WinError) -> u32 {
 
 fn device_path_from_id(drive_id: &str) -> Option<String> {
     let path = drive_id.strip_prefix("win:").unwrap_or(drive_id);
-    if path.is_empty() {
+    if path.is_empty() || path.chars().any(char::is_control) {
         return None;
     }
     if path.starts_with("\\\\.\\") || path.starts_with("\\\\?\\") {
@@ -249,15 +251,7 @@ impl TierFailure {
 }
 
 fn is_disconnect_code(code: u32) -> bool {
-    code == ERROR_DEVICE_NOT_CONNECTED.0
-        || code == ERROR_FILE_NOT_FOUND.0
-        || code == ERROR_PATH_NOT_FOUND.0
-        || code == ERROR_GEN_FAILURE.0
-        || code == ERROR_NOT_READY.0
-        || code == ERROR_NO_SUCH_DEVICE.0
-        || code == ERROR_BAD_COMMAND.0
-        || code == ERROR_MEDIA_CHANGED.0
-        || code == ERROR_UNRECOGNIZED_VOLUME.0
+    code == ERROR_DEVICE_NOT_CONNECTED.0 || code == ERROR_NO_SUCH_DEVICE.0
 }
 
 fn is_unsupported_code(code: u32) -> bool {
@@ -333,12 +327,10 @@ fn map_os_error(code: u32, drive: &PhysicalDrive, context: &str) -> BackendError
 fn map_failure(failure: TierFailure, drive: &PhysicalDrive) -> BackendError {
     match failure {
         TierFailure::Os { code, context } => map_os_error(code, drive, context),
-        TierFailure::SkippedStandby => BackendError::Io {
-            os_code: None,
-            message:
-                "skipped ATA pass-through while rotational drive is in standby to avoid waking it"
-                    .to_string(),
-        },
+        TierFailure::SkippedStandby => BackendError::NoSensorExposed(
+            "skipped ATA pass-through while rotational drive is in standby to avoid waking it"
+                .to_string(),
+        ),
         TierFailure::InvalidData { context } => BackendError::Io {
             os_code: None,
             message: format!("{context}: malformed or empty SMART response"),
@@ -420,11 +412,10 @@ fn read_temperature_property(handle: &DeviceHandle) -> Result<TemperatureTelemet
     let mut descriptor = TemperatureDescriptor::default();
     let returned =
         handle.ioctl_in_out_fixed(IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut descriptor)?;
-    let returned_len = if returned == 0 {
-        core::mem::size_of::<TemperatureDescriptor>()
-    } else {
-        usize::try_from(returned).unwrap_or(0)
-    };
+    if returned == 0 {
+        return Err(ERROR_INVALID_PARAMETER.0);
+    }
+    let returned_len = usize::try_from(returned).unwrap_or(0);
     let header_len = core::mem::offset_of!(TemperatureDescriptor, temperature_info);
     if returned_len < header_len {
         return Err(ERROR_INVALID_PARAMETER.0);
@@ -455,10 +446,14 @@ fn read_temperature_property(handle: &DeviceHandle) -> Result<TemperatureTelemet
         .skip(1)
         .map(|(index, temp)| (format!("Sensor {}", index + 1), *temp))
         .collect();
+    let (warn_c, crit_c) = sanitized_thresholds(
+        threshold_celsius(descriptor.warning_temperature),
+        threshold_celsius(descriptor.critical_temperature),
+    );
     Ok(TemperatureTelemetry {
         temp_celsius: primary_temp,
-        warn_c: threshold_celsius(descriptor.warning_temperature),
-        crit_c: threshold_celsius(descriptor.critical_temperature),
+        warn_c,
+        crit_c,
         extra_temps_celsius,
     })
 }
@@ -536,8 +531,10 @@ fn nvme_log_response_valid(returned: u32, proto: &STORAGE_PROTOCOL_SPECIFIC_DATA
 fn read_nvme_log(handle: &DeviceHandle) -> Result<NvmeLog, TierFailure> {
     const CONTEXT: &str = "NVMe SMART log query";
     let attempts = [
-        (StorageAdapterProtocolSpecificProperty, 0xFFFF_FFFFu32),
+        (StorageAdapterProtocolSpecificProperty, 0u32),
         (StorageDeviceProtocolSpecificProperty, 0u32),
+        // Legacy adapter sub-value retained as a last-resort fallback for old drivers.
+        (StorageAdapterProtocolSpecificProperty, 0xFFFF_FFFFu32),
     ];
     let mut last_code = ERROR_NOT_SUPPORTED.0;
     let mut saw_access_denied = false;
@@ -611,6 +608,7 @@ fn read_tier1(
                     snapshot.extra_temps_celsius = temp.extra_temps_celsius.clone();
                 }
             }
+            sanitize_snapshot_thresholds(&mut snapshot);
             snapshot.health_status = evaluate_health(&snapshot, None);
             return Ok(snapshot);
         }
@@ -625,6 +623,7 @@ fn read_tier1(
             snapshot.temp_warn_c = temp.warn_c;
             snapshot.temp_crit_c = temp.crit_c;
             snapshot.extra_temps_celsius = temp.extra_temps_celsius;
+            sanitize_snapshot_thresholds(&mut snapshot);
             snapshot.health_status = evaluate_health(&snapshot, None);
             Ok(snapshot)
         }
@@ -738,7 +737,9 @@ fn read_ata_smart(
     if opts.avoid_waking_standby && drive.is_rotational == Some(true) {
         match check_ata_power_mode(handle) {
             Ok(false) => {}
-            Ok(true) | Err(_) => return Err(TierFailure::SkippedStandby),
+            Ok(true) => return Err(TierFailure::SkippedStandby),
+            // Propagate OS errors (notably ERROR_ACCESS_DENIED) so the read/write retry can run.
+            Err(failure) => return Err(failure),
         }
     }
 
@@ -749,7 +750,7 @@ fn read_ata_smart(
             code,
             context: "ATA SMART READ DATA",
         })?;
-    if usize::try_from(returned).unwrap_or(0) < core::mem::offset_of!(AtaSmartBuf, data) {
+    if usize::try_from(returned).unwrap_or(0) < core::mem::size_of::<AtaSmartBuf>() {
         return Err(TierFailure::InvalidData {
             context: "ATA SMART READ DATA",
         });
@@ -767,7 +768,7 @@ fn read_ata_smart(
 
     let mut thresholds_buf = AtaSmartBuf::new(ATA_SMART_READ_THRESHOLDS);
     if let Ok(returned) = handle.ioctl_same_buffer(IOCTL_ATA_PASS_THROUGH, &mut thresholds_buf)
-        && usize::try_from(returned).unwrap_or(0) >= core::mem::offset_of!(AtaSmartBuf, data)
+        && usize::try_from(returned).unwrap_or(0) >= core::mem::size_of::<AtaSmartBuf>()
     {
         let _ = apply_ata_thresholds(&mut smart, &thresholds_buf.data);
     }
@@ -857,7 +858,17 @@ pub(super) fn read_smart(
             merge_temperature_fallback(&mut snapshot, &tier1_snapshot);
             Ok(snapshot)
         }
-        Err(_) => Ok(tier1_snapshot),
+        Err(tier2_failure) => {
+            let mapped = map_failure(tier2_failure, drive);
+            if mapped.is_disconnect() {
+                return Err(mapped);
+            }
+            let mut snapshot = tier1_snapshot;
+            if snapshot.degradation.is_none() {
+                snapshot.degradation = mapped.degradation_reason();
+            }
+            Ok(snapshot)
+        }
     }
 }
 

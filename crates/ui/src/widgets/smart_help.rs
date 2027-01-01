@@ -380,7 +380,15 @@ pub fn raw_value_display(attribute: &ferrodisc_core::RawSmartAttribute) -> RawVa
     let raw_display = attribute.raw_display.trim();
     let key = normalize_name(&attribute.name);
 
-    let is_temperature = key.contains("temperature") || matches!(attribute.id, 190 | 194 | 0x102);
+    let is_time_attribute = key.contains("temptime") || key.contains("temperaturetime");
+    let is_sensor_name = key.strip_prefix("sensor").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    let is_temperature = !is_time_attribute
+        && (key.contains("temperature")
+            || matches!(attribute.id, 190 | 194 | 0x102)
+            || (0x10F..=0x116).contains(&attribute.id)
+            || is_sensor_name);
     if is_temperature {
         return RawValueDisplay {
             value: crate::ui_fmt::format_temp_short(parse_temperature_c(attribute)),
@@ -399,14 +407,11 @@ pub fn raw_value_display(attribute: &ferrodisc_core::RawSmartAttribute) -> RawVa
     }
 
     if key.contains("dataunitsread") || key.contains("dataunitswritten") {
-        let count = attribute.raw_value;
-        let caveat = attribute
-            .raw_value
-            .checked_mul(512_000)
-            .map(crate::ui_fmt::format_bytes_decimal_compact);
+        // `nvme_parse` and `smartctl` already convert data units to bytes in `raw_value`.
+        let bytes = attribute.raw_value;
         return RawValueDisplay {
-            value: format!("{} units", crate::ui_fmt::commas_u64(count)),
-            caveat,
+            value: crate::ui_fmt::format_bytes_decimal_compact(bytes),
+            caveat: Some(format!("{} bytes", crate::ui_fmt::commas_u64(bytes))),
         };
     }
 
@@ -734,15 +739,30 @@ mod tests {
 
     #[test]
     fn raw_value_display_formats_nvme_data_units() {
-        let read = raw_attribute(5, "Data_Units_Read", 121_093_750, "121093750");
+        let read = raw_attribute(5, "Data_Units_Read", 61_999_999_999_999, "61999999999999");
         let display = raw_value_display(&read);
-        assert_eq!(display.value, "121,093,750 units");
-        assert_eq!(display.caveat.as_deref(), Some("62.0 TB"));
+        assert_eq!(display.value, "62.0 TB");
+        assert_eq!(display.caveat.as_deref(), Some("61,999,999,999,999 bytes"));
 
-        let written = raw_attribute(6, "Data_Units_Written", 93_750_000, "93750000");
+        let written = raw_attribute(
+            6,
+            "Data_Units_Written",
+            48_000_000_000_000,
+            "48000000000000",
+        );
         let display = raw_value_display(&written);
-        assert_eq!(display.value, "93,750,000 units");
-        assert_eq!(display.caveat.as_deref(), Some("48.0 TB"));
+        assert_eq!(display.value, "48.0 TB");
+        assert_eq!(display.caveat.as_deref(), Some("48,000,000,000,000 bytes"));
+    }
+
+    #[test]
+    fn raw_value_display_formats_auxiliary_sensors_and_temp_times() {
+        let sensor = raw_attribute(0x10F, "Sensor 1", 39, "38.5 C");
+        assert_eq!(raw_value_display(&sensor).value, "39 °C");
+        let named_sensor = raw_attribute(999, "Sensor 2", 42, "42.0 C");
+        assert_eq!(raw_value_display(&named_sensor).value, "42 °C");
+        let warn_time = raw_attribute(0x10D, "Warning_Temperature_Time", 120, "120 min");
+        assert_eq!(raw_value_display(&warn_time).value, "120 min");
     }
 
     #[test]

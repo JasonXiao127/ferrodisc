@@ -196,7 +196,7 @@ pub(crate) fn format_smart_text(drive: &PhysicalDrive, snapshot: &SmartSnapshot)
         lines.push(format!("Attributes ({}):", snapshot.raw_attributes.len()));
         lines.push(format!(
             "{:<5} {:<24} {:>4} {:>4} {:>4} {:<7} {:<20} STATUS",
-            "ID", "NAME", "CUR", "WOR", "THR", "PREFILL", "RAW"
+            "ID", "NAME", "CUR", "WOR", "THR", "PREFAIL", "RAW"
         ));
         for attr in &snapshot.raw_attributes {
             lines.push(format!(
@@ -234,17 +234,21 @@ fn format_row(cells: &[String; 6], widths: &[usize; 6]) -> String {
     line
 }
 
-fn sanitize_cell(value: &str) -> String {
+pub(crate) fn sanitize_terminal(value: &str) -> String {
     value
         .chars()
         .map(|character| {
-            if character.is_ascii_control() {
+            if character.is_control() {
                 ' '
             } else {
                 character
             }
         })
         .collect()
+}
+
+fn sanitize_cell(value: &str) -> String {
+    sanitize_terminal(value)
 }
 
 fn bus_label(bus: BusType) -> &'static str {

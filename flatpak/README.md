@@ -10,7 +10,7 @@ Flatpak manifest and metadata for `io.github.JasonXiao127.FerroDisc`, targeting 
 | `io.github.JasonXiao127.FerroDisc.desktop` | XDG desktop entry |
 | `io.github.JasonXiao127.FerroDisc.metainfo.xml` | AppStream metainfo |
 | `icons/io.github.JasonXiao127.FerroDisc.svg` | 64x64 scalable app icon (procedural design from `crates/ui/src/icon.rs`) |
-| `cargo-sources.json` | **Generated** offline Cargo dependency sources (not committed; see below) |
+| `cargo-sources.json` | **Generated** offline Cargo dependency sources (see below) |
 
 ## What works in the sandbox
 
@@ -43,7 +43,7 @@ flatpak install --user flathub \
 
 ## Generate `cargo-sources.json`
 
-The manifest consumes `flatpak/cargo-sources.json` (generated from `Cargo.lock` by `flatpak-cargo-generator`) for offline dependency builds. It is intentionally not committed here because the generator was not available in the authoring environment; generate it from the repository root before building:
+The manifest consumes `flatpak/cargo-sources.json` (generated from `Cargo.lock` by `flatpak-cargo-generator`) for offline dependency builds. The release workflow generates it automatically; regenerate it from the repository root before building locally:
 
 Using the host script `flatpak-cargo-generator.py` from [flatpak-builder-tools](https://github.com/flatpak/flatpak-builder-tools/tree/master/cargo), checked out at `flatpak/flatpak-builder-tools/cargo` (Python 3.9+ with `aiohttp`, `PyYAML`, `tomlkit`):
 
@@ -51,7 +51,7 @@ Using the host script `flatpak-cargo-generator.py` from [flatpak-builder-tools](
 python3 flatpak-cargo-generator.py Cargo.lock -o flatpak/cargo-sources.json
 ```
 
-The generated file is referenced as `cargo-sources.json` relative to the manifest directory; commit it alongside the manifest for reproducible builds.
+The generated file is referenced as `cargo-sources.json` relative to the manifest directory; commit it alongside the manifest when you want fully reproducible offline builds from a fresh checkout.
 
 In CI, `.github/workflows/release.yml` generates `flatpak/cargo-sources.json` from `Cargo.lock` and builds `ferrodisc-linux-x86_64.flatpak` automatically during release runs.
 

@@ -26,6 +26,7 @@ struct CacheState {
     connection: Option<zbus::Connection>,
     checked: bool,
     available: bool,
+    disconnect_pending: bool,
 }
 
 /// Cached UDisks2 connection and availability latch shared by the Linux backend.
@@ -43,17 +44,27 @@ impl Udisks2Cache {
         }
         state.checked = false;
         state.available = false;
+        state.disconnect_pending = false;
     }
 
     /// Read cached UDisks2 SMART properties for `drive`, returning `None` to fall through.
     pub(crate) fn read_snapshot(&self, drive: &PhysicalDrive) -> Option<SmartSnapshot> {
         let device_name = discovery::drive_device_name(&drive.id)?;
         let connection = self.connection()?;
-        let Some(objects) = fetch_managed_objects(&connection) else {
-            self.mark_unavailable();
-            return None;
+        let objects = match fetch_managed_objects(&connection) {
+            Ok(objects) => objects,
+            Err(error) => {
+                self.mark_unavailable(is_unknown_object_error(&error));
+                return None;
+            }
         };
         map_objects(&objects, device_name, &drive.id)
+    }
+
+    /// Take and clear a pending UnknownObject/disconnect signal.
+    pub(crate) fn take_disconnect(&self) -> bool {
+        let mut state = self.lock_state();
+        std::mem::take(&mut state.disconnect_pending)
     }
 
     fn connection(&self) -> Option<zbus::Connection> {
@@ -86,10 +97,13 @@ impl Udisks2Cache {
         }
     }
 
-    fn mark_unavailable(&self) {
+    fn mark_unavailable(&self, disconnected: bool) {
         let mut state = self.lock_state();
         state.checked = true;
         state.available = false;
+        if disconnected {
+            state.disconnect_pending = true;
+        }
     }
 
     fn lock_state(&self) -> MutexGuard<'_, CacheState> {
@@ -105,16 +119,25 @@ fn system_bus_socket_present() -> bool {
         || Path::new("/var/run/dbus/system_bus_socket").exists()
 }
 
-fn fetch_managed_objects(connection: &zbus::Connection) -> Option<ManagedObjects> {
+fn fetch_managed_objects(
+    connection: &zbus::Connection,
+) -> Result<ManagedObjects, zbus::fdo::Error> {
     zbus::block_on(async {
         let proxy = zbus::fdo::ObjectManagerProxy::builder(connection)
             .destination(UDISKS2_DESTINATION)
             .path(UDISKS2_OBJECT_MANAGER_PATH)
             .build()
-            .await
-            .ok()?;
-        proxy.get_managed_objects().await.ok()
+            .await?;
+        proxy.get_managed_objects().await
     })
+}
+
+fn is_unknown_object_error(error: &zbus::fdo::Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("unknownobject")
+        || text.contains("nosuchobject")
+        || text.contains("unknown object")
+        || text.contains("no such object")
 }
 
 fn map_objects(
@@ -316,13 +339,15 @@ fn map_ata_properties(
     if !has_any {
         return None;
     }
-    let passed = if smart_failing == Some(true) || failing_attributes > 0 || failed_in_the_past > 0
-    {
+    let passed = if smart_failing == Some(true) || failing_attributes > 0 {
         Some(false)
     } else {
         smart_failing.map(|failing| !failing)
     };
     snapshot.health_status = evaluate_health(&snapshot, passed);
+    if failed_in_the_past > 0 && snapshot.health_status == HealthStatus::Good {
+        snapshot.health_status = HealthStatus::Caution;
+    }
     Some(snapshot)
 }
 
@@ -565,6 +590,23 @@ mod tests {
         assert_eq!(unknown_snapshot.media_errors, None);
         assert!(unknown_snapshot.raw_attributes.is_empty());
         assert_eq!(unknown_snapshot.health_status, HealthStatus::Good);
+    }
+
+    #[test]
+    fn historical_ata_failures_are_caution_not_critical() {
+        let mut properties = HashMap::new();
+        properties.insert("SmartUpdated".to_string(), OwnedVariant::from(42u64));
+        properties.insert("SmartSupported".to_string(), OwnedVariant::from(true));
+        properties.insert("SmartEnabled".to_string(), OwnedVariant::from(true));
+        properties.insert("SmartFailing".to_string(), OwnedVariant::from(false));
+        properties.insert(
+            "SmartNumAttributesFailedInThePast".to_string(),
+            OwnedVariant::from(2i32),
+        );
+        let Some(snapshot) = map_ata_properties(&properties, "linux:/dev/sda") else {
+            panic!("expected ATA snapshot with historical failure");
+        };
+        assert_eq!(snapshot.health_status, HealthStatus::Caution);
     }
 
     #[test]

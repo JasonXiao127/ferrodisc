@@ -76,6 +76,9 @@ impl PhaseEngine for LinuxUringEngine {
     }
 
     fn run_worker(&self, ctx: &mut WorkerContext<'_>) -> Result<(), DiskError> {
+        if self.fallback_used.load(Ordering::Relaxed) {
+            return LinuxPreadEngine::new().run_worker(ctx);
+        }
         let entries = ring_entries(ctx.spec.queue_depth)?;
         let ring = match IoUring::new(entries) {
             Ok(ring) => ring,
@@ -357,7 +360,7 @@ impl DrainGuard {
             let result = cqe.result();
             if let Some(recorder) = sink.as_mut() {
                 let op = if slot.is_write { "write" } else { "read" };
-                if result <= 0 {
+                if result < 0 {
                     let os_code = result.saturating_neg();
                     return Err(map_errno_code(
                         os_code,
@@ -367,7 +370,7 @@ impl DrainGuard {
                         ),
                     ));
                 }
-                if result != expected_bytes {
+                if result == 0 || result != expected_bytes {
                     return Err(DiskError::Io {
                         os_code: None,
                         message: format!(

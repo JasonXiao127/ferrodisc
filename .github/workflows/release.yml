@@ -150,7 +150,8 @@ jobs:
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/ferrodisc" "$stage/"
           cp "target/${{ matrix.target }}/release/ferrodisc-ui" "$stage/"
-          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "$stage" ferrodisc ferrodisc-ui
+          cp LICENSE-MIT LICENSE-APACHE README.md "$stage/"
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "$stage" ferrodisc ferrodisc-ui LICENSE-MIT LICENSE-APACHE README.md
           ls -lh "dist/${{ matrix.artifact }}.tar.gz"
       - name: Package binaries (Windows)
         if: runner.os == 'Windows'
@@ -160,6 +161,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/ferrodisc.exe" "$stage/"
           Copy-Item "target/${{ matrix.target }}/release/ferrodisc-ui.exe" "$stage/"
+          Copy-Item LICENSE-MIT,LICENSE-APACHE,README.md "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
           Get-Item "dist/${{ matrix.artifact }}.zip" | Format-List Name,Length
       - name: Attest build provenance

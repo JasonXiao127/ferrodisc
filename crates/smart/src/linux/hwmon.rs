@@ -2,7 +2,7 @@
 
 use super::discovery;
 use crate::backend::BackendError;
-use crate::health::evaluate_health;
+use crate::health::{evaluate_health, sanitize_snapshot_thresholds};
 use ferrodisc_core::{BusType, PhysicalDrive, SmartReadOptions, SmartSnapshot, TelemetrySource};
 use std::collections::BTreeSet;
 use std::fs;
@@ -87,6 +87,7 @@ pub(crate) fn read_hwmon(
         .clone_from(&chosen.selection.extras);
     snapshot.temp_warn_c = read_threshold(&chosen.path, chosen.selection.primary.index, "max");
     snapshot.temp_crit_c = read_threshold(&chosen.path, chosen.selection.primary.index, "crit");
+    sanitize_snapshot_thresholds(&mut snapshot);
     snapshot.health_status = evaluate_health(&snapshot, None);
     Ok(snapshot)
 }
@@ -284,11 +285,11 @@ fn select_hwmon_sensors(sensors: &[SensorSample]) -> Option<HwmonSelection> {
 fn parse_millidegrees(text: &str) -> Option<f32> {
     let milli = text.trim().parse::<i32>().ok()?;
     let celsius = milli as f32 / 1000.0;
-    celsius.is_finite().then_some(celsius)
+    (celsius.is_finite() && (-100.0..=200.0).contains(&celsius)).then_some(celsius)
 }
 
 fn threshold_from_millidegrees(text: &str) -> Option<f32> {
-    parse_millidegrees(text).filter(|value| *value > 0.0)
+    parse_millidegrees(text).filter(|value| (20.0..=120.0).contains(value))
 }
 
 fn read_millidegrees_file(path: &Path) -> Option<f32> {
@@ -384,7 +385,9 @@ mod tests {
         assert_eq!(threshold_from_millidegrees("75000"), Some(75.0));
         assert_eq!(threshold_from_millidegrees("0"), None);
         assert_eq!(threshold_from_millidegrees("-1000"), None);
+        assert_eq!(threshold_from_millidegrees("150000"), None);
         assert_eq!(threshold_from_millidegrees("bad"), None);
+        assert_eq!(parse_millidegrees("500000"), None);
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub(super) fn discover_drives() -> Vec<PhysicalDrive> {
         let Some(info) = query_disk(&interface) else {
             continue;
         };
-        if disks.contains_key(&info.number) {
+        if disks.contains_key(&info.number) || info.bus == BusType::Virtual {
             continue;
         }
         let device_path = format!("\\\\.\\PhysicalDrive{}", info.number);
@@ -215,11 +215,7 @@ fn query_property_bytes(
         let mut buffer = vec![0u8; size];
         match handle.ioctl_input_output(IOCTL_STORAGE_QUERY_PROPERTY, &query, &mut buffer) {
             Ok(returned) => {
-                let returned_len = if returned == 0 {
-                    buffer.len()
-                } else {
-                    usize::try_from(returned).ok()?
-                };
+                let returned_len = usize::try_from(returned).ok()?;
                 if returned_len == 0 {
                     return None;
                 }

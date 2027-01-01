@@ -18,6 +18,50 @@ pub fn evaluate_health(snapshot: &SmartSnapshot, smartctl_passed: Option<bool>) 
     HealthStatus::Good
 }
 
+/// Sanitize a warning/critical threshold pair against the shared `20..=120 °C` bounds.
+///
+/// A single valid value is kept; when both are present they must satisfy `warn < crit`.
+pub(crate) fn sanitized_thresholds(
+    warn: Option<f32>,
+    crit: Option<f32>,
+) -> (Option<f32>, Option<f32>) {
+    fn valid(value: f32) -> bool {
+        value.is_finite() && (20.0..=120.0).contains(&value)
+    }
+    let warn = warn.filter(|value| valid(*value));
+    let crit = crit.filter(|value| valid(*value));
+    if let (Some(warn_value), Some(crit_value)) = (warn, crit)
+        && warn_value >= crit_value
+    {
+        return (None, None);
+    }
+    (warn, crit)
+}
+
+/// Apply [`sanitized_thresholds`] in place on a snapshot.
+pub(crate) fn sanitize_snapshot_thresholds(snapshot: &mut SmartSnapshot) {
+    let (warn, crit) = sanitized_thresholds(snapshot.temp_warn_c, snapshot.temp_crit_c);
+    snapshot.temp_warn_c = warn;
+    snapshot.temp_crit_c = crit;
+}
+
+/// Whether a snapshot carries any full S.M.A.R.T. telemetry beyond temperature sensors.
+pub(crate) fn has_full_smart_telemetry(snapshot: &SmartSnapshot) -> bool {
+    snapshot.critical_warning_bits.is_some()
+        || snapshot.wear_percent_used.is_some()
+        || snapshot.available_spare.is_some()
+        || snapshot.available_spare_threshold.is_some()
+        || snapshot.power_on_hours.is_some()
+        || snapshot.power_cycles.is_some()
+        || snapshot.total_bytes_read.is_some()
+        || snapshot.total_bytes_written.is_some()
+        || snapshot.unsafe_shutdowns.is_some()
+        || snapshot.media_errors.is_some()
+        || snapshot.throttle_transitions.is_some()
+        || snapshot.throttle_time_secs.is_some()
+        || !snapshot.raw_attributes.is_empty()
+}
+
 /// Merge Tier 1 temperature thresholds and extra sensors into a richer snapshot.
 ///
 /// Existing fields in `primary` win; missing temperature data is filled from `supplement`.
@@ -42,6 +86,7 @@ pub(crate) fn merge_temperature_fallback(primary: &mut SmartSnapshot, supplement
             primary.extra_temps_celsius.push((name.clone(), *temp));
         }
     }
+    sanitize_snapshot_thresholds(primary);
     let previous = primary.health_status;
     let evaluated = evaluate_health(primary, None);
     primary.health_status = more_severe_health(previous, evaluated);
@@ -111,7 +156,8 @@ fn is_critical(snapshot: &SmartSnapshot, smartctl_passed: Option<bool>) -> bool 
     if snapshot.raw_attributes.iter().any(attribute_prefail_failed) {
         return true;
     }
-    if let (Some(temp), Some(crit_c)) = (snapshot.temp_celsius, snapshot.temp_crit_c)
+    let (_, crit_c) = sanitized_thresholds(snapshot.temp_warn_c, snapshot.temp_crit_c);
+    if let (Some(temp), Some(crit_c)) = (snapshot.temp_celsius, crit_c)
         && temp >= crit_c
     {
         return true;
@@ -126,7 +172,8 @@ fn is_caution(snapshot: &SmartSnapshot) -> bool {
         .raw_attributes
         .iter()
         .any(|attr| attr.raw_value > 0 && is_caution_raw_attribute(attr.id));
-    let temp_caution = match (snapshot.temp_celsius, snapshot.temp_warn_c) {
+    let (warn_c, _) = sanitized_thresholds(snapshot.temp_warn_c, snapshot.temp_crit_c);
+    let temp_caution = match (snapshot.temp_celsius, warn_c) {
         (Some(temp), Some(warn_c)) => temp >= warn_c,
         _ => false,
     };
@@ -297,6 +344,21 @@ mod tests {
             .raw_attributes
             .push(attr(5, Some(100), Some(10), true, 0));
         assert_eq!(evaluate_health(&snapshot, Some(true)), HealthStatus::Good);
+    }
+
+    #[test]
+    fn out_of_range_thresholds_do_not_trigger_health_status() {
+        let mut snapshot = base_snapshot();
+        snapshot.temp_celsius = Some(40.0);
+        snapshot.temp_warn_c = Some(0.0);
+        snapshot.temp_crit_c = Some(0.0);
+        assert_eq!(evaluate_health(&snapshot, Some(true)), HealthStatus::Good);
+
+        let mut inverted = base_snapshot();
+        inverted.temp_celsius = Some(70.0);
+        inverted.temp_warn_c = Some(80.0);
+        inverted.temp_crit_c = Some(60.0);
+        assert_eq!(evaluate_health(&inverted, Some(true)), HealthStatus::Good);
     }
 
     #[test]

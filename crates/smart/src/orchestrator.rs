@@ -22,6 +22,7 @@ type LateReceivers = HashMap<DriveId, LateEntry>;
 struct LateEntry {
     generation: u64,
     receiver: Receiver<WorkerReply>,
+    opts: SmartReadOptions,
 }
 
 /// Orchestrator deadline and per-drive backoff configuration.
@@ -59,6 +60,9 @@ enum LateReply {
     None,
     Pending,
     Closed {
+        generation: u64,
+    },
+    Stale {
         generation: u64,
     },
     Ready {
@@ -149,6 +153,8 @@ impl SmartOrchestrator {
             let mut state = lock(&self.state);
             let present: HashSet<DriveId> = drives.iter().map(|drive| drive.id.clone()).collect();
             state.disconnected.retain(|id| present.contains(id));
+            let mut receivers = lock(&self.late_receivers);
+            receivers.retain(|id, _| present.contains(id));
         }
         drives
     }
@@ -156,8 +162,9 @@ impl SmartOrchestrator {
     /// Read S.M.A.R.T. data with a hard deadline; late replies are accepted on the next call.
     pub fn read_smart(&self, drive: &PhysicalDrive, opts: SmartReadOptions) -> SmartSnapshot {
         let id = drive.id.clone();
+        let mut stale_discarded = false;
 
-        match self.poll_late(&id) {
+        match self.poll_late(&id, opts) {
             LateReply::Ready { result, generation } => {
                 remove_in_flight_generation(&self.in_flight, &id, generation);
                 return self.finish_result(drive, *result);
@@ -165,8 +172,9 @@ impl SmartOrchestrator {
             LateReply::Pending => {
                 return unavailable_snapshot(drive, Some(DegradationReason::TimedOut));
             }
-            LateReply::Closed { generation } => {
+            LateReply::Closed { generation } | LateReply::Stale { generation } => {
                 remove_in_flight_generation(&self.in_flight, &id, generation);
+                stale_discarded = true;
             }
             LateReply::None => {}
         }
@@ -175,17 +183,19 @@ impl SmartOrchestrator {
             return unavailable_snapshot(drive, Some(DegradationReason::TimedOut));
         }
 
-        let blocked_degradation = {
-            let state = lock(&self.state);
-            match state.failures.get(&id) {
-                Some(failure) if Instant::now() < failure.retry_after => {
-                    Some(failure.last_degradation)
+        if !stale_discarded {
+            let blocked_degradation = {
+                let state = lock(&self.state);
+                match state.failures.get(&id) {
+                    Some(failure) if Instant::now() < failure.retry_after => {
+                        Some(failure.last_degradation)
+                    }
+                    _ => None,
                 }
-                _ => None,
+            };
+            if let Some(degradation) = blocked_degradation {
+                return unavailable_snapshot(drive, degradation);
             }
-        };
-        if let Some(degradation) = blocked_degradation {
-            return unavailable_snapshot(drive, degradation);
         }
 
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
@@ -220,13 +230,20 @@ impl SmartOrchestrator {
                 self.finish_result(drive, result)
             }
             Err(RecvTimeoutError::Timeout) => {
-                lock(&self.late_receivers).insert(
-                    id.clone(),
-                    LateEntry {
-                        generation,
-                        receiver: rx,
-                    },
-                );
+                {
+                    let mut receivers = lock(&self.late_receivers);
+                    let in_flight = lock(&self.in_flight);
+                    if in_flight.get(&id) == Some(&generation) {
+                        receivers.insert(
+                            id.clone(),
+                            LateEntry {
+                                generation,
+                                receiver: rx,
+                                opts,
+                            },
+                        );
+                    }
+                }
                 self.record_failure(&id, Some(DegradationReason::TimedOut), false);
                 unavailable_snapshot(drive, Some(DegradationReason::TimedOut))
             }
@@ -241,6 +258,7 @@ impl SmartOrchestrator {
     /// Whether a worker for `drive_id` is still running or its late reply is unclaimed.
     pub fn is_in_flight(&self, drive_id: &str) -> bool {
         lock(&self.in_flight).contains_key(drive_id)
+            || lock(&self.late_receivers).contains_key(drive_id)
     }
 
     /// Whether the last backend error for `drive_id` indicated a disconnected device.
@@ -258,21 +276,33 @@ impl SmartOrchestrator {
         self.refresh_requested.swap(false, Ordering::SeqCst)
     }
 
-    fn poll_late(&self, drive_id: &str) -> LateReply {
+    fn poll_late(&self, drive_id: &str, opts: SmartReadOptions) -> LateReply {
         let mut receivers = lock(&self.late_receivers);
         let outcome = {
             let Some(entry) = receivers.get(drive_id) else {
                 return LateReply::None;
             };
-            match entry.receiver.try_recv() {
-                Ok(result) => LateReply::Ready {
-                    result: Box::new(result),
-                    generation: entry.generation,
-                },
-                Err(TryRecvError::Empty) => LateReply::Pending,
-                Err(TryRecvError::Disconnected) => LateReply::Closed {
-                    generation: entry.generation,
-                },
+            if entry.opts != opts {
+                match entry.receiver.try_recv() {
+                    Ok(_) => LateReply::Stale {
+                        generation: entry.generation,
+                    },
+                    Err(TryRecvError::Empty) => LateReply::Pending,
+                    Err(TryRecvError::Disconnected) => LateReply::Stale {
+                        generation: entry.generation,
+                    },
+                }
+            } else {
+                match entry.receiver.try_recv() {
+                    Ok(result) => LateReply::Ready {
+                        result: Box::new(result),
+                        generation: entry.generation,
+                    },
+                    Err(TryRecvError::Empty) => LateReply::Pending,
+                    Err(TryRecvError::Disconnected) => LateReply::Closed {
+                        generation: entry.generation,
+                    },
+                }
             }
         };
         if !matches!(outcome, LateReply::Pending) {
@@ -363,7 +393,17 @@ fn perform_read(
     opts: SmartReadOptions,
 ) -> WorkerReply {
     match backend.read_smart(drive, opts) {
-        Ok(snapshot) => Ok(snapshot),
+        Ok(snapshot) => {
+            if opts.allow_smartctl_fallback
+                && matches!(drive.bus, BusType::UsbBridge | BusType::Unknown)
+                && !crate::health::has_full_smart_telemetry(&snapshot)
+                && let Some(mut fallback) = smartctl::read_via_smartctl(drive, opts)
+            {
+                crate::health::merge_temperature_fallback(&mut fallback, &snapshot);
+                return Ok(fallback);
+            }
+            Ok(snapshot)
+        }
         Err(error) => {
             if !error.is_disconnect()
                 && opts.allow_smartctl_fallback
@@ -637,6 +677,41 @@ mod tests {
             assert!(orch.take_refresh_request());
             assert!(!orch.needs_refresh());
         }
+    }
+
+    #[test]
+    fn late_reply_with_different_options_is_discarded() {
+        let backend = MockBackend::new(MockAction::Ok {
+            delay: Duration::from_millis(80),
+            temp: 41.0,
+        });
+        let orch = orchestrator(
+            &backend,
+            OrchestratorConfig {
+                deadline: Duration::from_millis(15),
+                backoff_initial: Duration::from_secs(60),
+                backoff_max: Duration::from_secs(60),
+            },
+        );
+        let drive = sample_drive(BusType::Unknown);
+        let fast_opts = SmartReadOptions {
+            fast_temp_only: true,
+            ..SmartReadOptions::default()
+        };
+        let full_opts = SmartReadOptions::default();
+
+        let first = orch.read_smart(&drive, fast_opts);
+        assert_eq!(first.degradation, Some(DegradationReason::TimedOut));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+
+        std::thread::sleep(Duration::from_millis(130));
+        let second = orch.read_smart(&drive, full_opts);
+        assert_eq!(second.degradation, Some(DegradationReason::TimedOut));
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            2,
+            "stale fast reply must not be returned for a full read"
+        );
     }
 
     #[test]

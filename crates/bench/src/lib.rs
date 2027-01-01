@@ -15,5 +15,5 @@ pub use engine::{PhaseEngine, WorkerContext};
 pub use histogram::LatencyHistogram;
 pub use prng::Xoshiro256PlusPlus;
 pub use runner::{BenchRunner, run_benchmark, run_benchmark_with_engine};
-pub use tempfile::{TempFile, sweep_orphans};
+pub use tempfile::{TempFile, required_space_bytes, sweep_orphans};
 pub use workload::Workload;

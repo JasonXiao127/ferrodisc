@@ -274,7 +274,7 @@ pub fn drive_card(
         )
     });
 
-    if focused && !selected {
+    if focused {
         focus_ring(ui, rect, CORNER_CARD, c);
     }
 
